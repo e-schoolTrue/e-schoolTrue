@@ -55,7 +55,16 @@ export default defineConfig({
               "#app":path.resolve('.'),
             }
           },
+          // SEV1 mr#students : le bundle main minifié renommait les classes
+          // d'entités -> "Entity metadata for mr#students" au boot.
+          // Fix : minify OFF sur le main SEUL (renderer intact) + keepNames
+          // pour verrouiller les noms de classes TypeORM (esbuild).
+          esbuild:{
+            keepNames:true,
+          },
           build:{
+            // main seul : pas d'impact renderer (renderer garde son minify).
+            minify:false,
             rollupOptions:{
               external:["typeorm", "electron-print-preview"]
             }

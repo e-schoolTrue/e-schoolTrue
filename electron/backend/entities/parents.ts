@@ -8,7 +8,7 @@ import {
   Index,
 } from "typeorm";
 
-import type { StudentEntity } from "./students";
+import { StudentEntity } from "./students";
 
 /**
  * ParentEntity — Option B Table Parent (Expand seulement).
@@ -74,6 +74,6 @@ export class ParentEntity {
   @UpdateDateColumn()
   updatedAt?: Date;
 
-  @OneToMany("StudentEntity", "parent")
+  @OneToMany(() => StudentEntity, (s) => s.parent)
   students?: StudentEntity[];
 }

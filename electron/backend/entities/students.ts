@@ -100,7 +100,7 @@ export class StudentEntity {
    * - Les colonnes à-plat (fatherFirstname/..., `famillyPhone`) sont
    *   CONSERVÉES (double-écriture) — jamais supprimées dans cette phase.
    */
-  @ManyToOne(() => ParentEntity, { nullable: true, onDelete: "SET NULL" })
+  @ManyToOne(() => ParentEntity, (p) => p.students, { nullable: true, onDelete: "SET NULL" })
   @JoinColumn({ name: "parentId" })
   parent?: ParentEntity | null;
 

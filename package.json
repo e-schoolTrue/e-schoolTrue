@@ -1,7 +1,7 @@
 {
   "name": "e-school",
   "private": true,
-  "version": "1.2.0",
+  "version": "1.2.1",
   "scripts": {
     "dev": "vite",
     "build": "vue-tsc --noEmit && vite build && electron-builder --win --linux --publish always",
@@ -23,7 +23,9 @@
     "migration:revert": "tsx --tsconfig tsconfig.node.json ./node_modules/typeorm/cli.js migration:revert -d electron/tools/typeorm-datasource.ts",
     "migration:dryrun": "tsx --tsconfig tsconfig.node.json electron/tools/migration-dryrun.ts",
     "db:schema:log": "tsx --tsconfig tsconfig.node.json electron/tools/schema-dump.ts",
-    "test:migration:upgrade": "vitest run electron/backend/__tests__/migration-upgrade.spec.ts"
+    "test:migration:upgrade": "vitest run electron/backend/__tests__/migration-upgrade.spec.ts",
+    "guard:relations": "node scripts/check-no-string-relations.cjs",
+    "guard:relations:strict": "node scripts/check-no-string-relations.cjs --strict-dist"
   },
   "dependencies": {
     "@noble/ed25519": "^2.2.0",
