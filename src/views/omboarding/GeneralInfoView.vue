@@ -6,6 +6,7 @@ import { ElMessage } from 'element-plus'
 import type { UploadProps, FormInstance, FormRules } from 'element-plus' 
 import { Plus, Picture, Delete } from '@element-plus/icons-vue' 
 import WizardViewBase from './WizardViewBase.vue'
+import PhotoEditorDialog from '@/components/common/PhotoEditorDialog.vue'
 
 
 const countries = [
@@ -47,7 +48,9 @@ const formData = ref<SchoolFormData>({
   foundationYear: new Date().getFullYear(),
   logoFile: null
 });
-const logoPreview = ref<string>(''); 
+const logoPreview = ref<string>('');
+const logoEditorOpen = ref(false);
+const logoEditorSrc = ref(''); 
 const fileInput = ref<HTMLInputElement | null>(null);
 const isSaving = ref(false);
 
@@ -73,10 +76,7 @@ const rules = computed<FormRules<SchoolFormData>>(() => ({
 const handleLogoChange = (event: Event) => {
   const target = event.target as HTMLInputElement;
   const file = target.files?.[0];
-
   if (!file) return;
-
-  // Validation du type et de la taille (peut être ajustée)
   if (!file.type.startsWith('image/')) {
     ElMessage.error('Veuillez sélectionner un fichier image (JPG, PNG, GIF, etc.).');
     return;
@@ -85,15 +85,21 @@ const handleLogoChange = (event: Event) => {
     ElMessage.error("La taille du logo ne doit pas dépasser 2 Mo (max 2 Mo).");
     return;
   }
-
-  formData.value.logoFile = file;
-  logoPreview.value = URL.createObjectURL(file);
-
-  // Effacer la valeur de l'input pour permettre de resélectionner le même fichier
+  const reader = new FileReader();
+  reader.onload = () => {
+    logoEditorSrc.value = String(reader.result || '');
+    logoEditorOpen.value = true;
+  };
+  reader.readAsDataURL(file);
   if (fileInput.value) {
     fileInput.value.value = '';
   }
 };
+
+function onLogoConfirm(payload: { dataUrl: string; file: File }) {
+  formData.value.logoFile = payload.file;
+  logoPreview.value = payload.dataUrl;
+}
 
 const removeLogo = () => {
   formData.value.logoFile = null;
@@ -355,6 +361,13 @@ function goBack() {
       </el-button>
     </template>
   </wizard-view-base>
+  <PhotoEditorDialog
+    v-model="logoEditorOpen"
+    :src="logoEditorSrc"
+    aspect="square"
+    title="Logo de l'établissement"
+    @confirm="onLogoConfirm"
+  />
 </template>
 
 <style scoped>

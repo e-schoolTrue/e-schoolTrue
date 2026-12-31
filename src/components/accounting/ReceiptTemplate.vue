@@ -1,16 +1,16 @@
 <template>
   <div id="receipt-print-zone" class="casy">
-    <!-- Header : double logo + République Guinée + école + logo droite + photo élève -->
+    <!-- Header partagé : logo unique, en-tête pays dynamique, coordonnées école -->
     <div class="casy__head">
       <img v-if="logo" :src="logo" alt="Logo école" class="casy__logo" />
       <div v-else class="casy__logo-ph" aria-hidden="true">🏫</div>
       <div class="casy__school">
-        <p class="casy__rep">RÉPUBLIQUE DE GUINÉE</p>
-        <h2 class="casy__name">{{ schoolName || 'COMPLEXE SCOLAIRE' }}</h2>
-        <p class="casy__dev">Travail — Justice — Solidarité</p>
+        <p class="casy__rep">{{ headerData.countryName }}</p>
+        <h2 class="casy__name">{{ schoolName }}</h2>
+        <p class="casy__dev">{{ headerData.motto }}</p>
+        <p class="casy__dev" v-if="schoolAddress">{{ schoolAddress }}<span v-if="schoolTown">, {{ schoolTown }}</span></p>
+        <p class="casy__dev" v-if="schoolPhone || schoolEmail">{{ schoolPhone }}<span v-if="schoolEmail"> · {{ schoolEmail }}</span></p>
       </div>
-      <img v-if="logo" :src="logo" alt="" aria-hidden="true" class="casy__logo" />
-      <div v-else class="casy__logo-ph" aria-hidden="true">🏫</div>
       <div class="casy__photo">
         <img v-if="photo" :src="photo" alt="Photo élève" />
         <span v-else>PHOTO</span>
@@ -50,6 +50,7 @@
     <div class="casy__cols">
       <div class="casy__col">
         <h4>{{ monthlyTitle }}</h4>
+        <p class="casy__imputation-sub">Imputation : {{ imputationSubtitle }}</p>
         <div v-for="g in monthGroups" :key="g.label" class="casy__group">
           <p class="casy__group-label">{{ g.label }}</p>
           <div v-for="m in g.rows" :key="m.mois" class="casy__month" :class="{ 'is-paid': m.paye }">
@@ -115,12 +116,15 @@ import QrcodeVue from 'qrcode.vue'
 import { useCurrency } from '@/composables/useCurrency'
 import { buildCasyMonthlyGrid, dateEnLettres, formatJJMMAAAA, maskRef, type PaymentImputationOrder } from '@/utils/receiptCasy'
 import { labelModeGuinee } from '@/composables/useReceipt'
-import { normalizeImputationOrder } from '@/composables/useImputationOrder'
+import { normalizeImputationOrder, imputationOrderLabel } from '@/composables/useImputationOrder'
 import type { CasyMonthlyRow, CasyTrancheRow, CasyTotaux } from '@/utils/receiptCasy'
+import { getCountryHeaderData } from '@/utils/printHeader'
 
 const props = defineProps<{
   schoolName: string
   schoolAddress: string
+  schoolTown?: string
+  schoolCountry?: string
   schoolPhone: string
   schoolEmail?: string
   schoolYear?: string
@@ -162,6 +166,8 @@ const props = defineProps<{
   imputationOrder?: PaymentImputationOrder
 }>()
 
+const headerData = computed(() => getCountryHeaderData(props.schoolCountry, props.schoolTown, { country: props.schoolCountry, town: props.schoolTown, address: props.schoolAddress, phone: props.schoolPhone, email: props.schoolEmail }))
+
 const { formatCurrency } = useCurrency()
 const formatted = computed(() => safeFmt(props.montant))
 const montantJourTxt = computed(() => safeFmt(props.montantJour ?? props.montant))
@@ -189,16 +195,18 @@ const prenomsNom = computed(() => {
 })
 
 const orderNorm = computed(() => normalizeImputationOrder(props.imputationOrder))
+const imputationSubtitle = computed(() => imputationOrderLabel(orderNorm.value))
 const monthlyList = computed<CasyMonthlyRow[]>(() => {
   if (props.monthlyGrid?.length) return props.monthlyGrid
   const annuel = Number(props.annuel ?? props.totaux?.coutAnnuel ?? 0)
   return buildCasyMonthlyGrid(annuel, 0, undefined, orderNorm.value)
 })
-const monthlyTitle = computed(() =>
-  orderNorm.value === 'FIRST_FIRST'
-    ? 'Paiement mensuel — Octobre à Juin'
-    : `Paiement mensuel — ${monthlyList.value.map((m) => m.mois.slice(0, 3)).join(' / ')}`,
-)
+const monthlyTitle = computed(() => {
+  // LAST_FIRST → "Juin, Octobre à Mai" (Juin premier, puis Oct→Mai) ; FIRST_FIRST → "Octobre à Juin".
+  if (orderNorm.value === 'FIRST_FIRST') return 'Paiement mensuel — Octobre à Juin'
+  if (orderNorm.value === 'LAST_FIRST') return 'Paiement mensuel — Juin, Octobre à Mai'
+  return `Paiement mensuel — ${monthlyList.value.map((m) => m.mois.slice(0, 3)).join(' / ')}`
+})
 const monthGroups = computed(() => {
   // Groupes dynamiques par tranches de 3 dans l'ordre d'imputation (reflète la config).
   const groups: Array<{ label: string; rows: CasyMonthlyRow[] }> = []
@@ -268,6 +276,7 @@ const modeGuinee = computed(() => labelModeGuinee(props.mode))
 .casy__col { padding: 4px 6px; }
 .casy__col + .casy__col { border-left: 1.5px solid #111; }
 .casy__col h4 { margin: 0 0 3px; font-size: 10px; text-align: center; text-transform: uppercase; border-bottom: 1px solid #111; padding-bottom: 2px; }
+.casy__imputation-sub { margin: 0 0 3px; font-size: 8.5px; text-align: center; color: #555; font-style: italic; }
 .casy__group-label { font-size: 8.5px; font-weight: 700; color: #555; margin: 2px 0; }
 .casy__month, .casy__tranche { display: flex; align-items: center; gap: 4px; border: 1px solid #9ca3af; border-radius: 3px; padding: 1px 4px; margin-bottom: 2px; background: #fff; }
 .casy__month.is-paid, .casy__tranche.is-paid { background: #e8f5e9; border-color: #16a34a; }

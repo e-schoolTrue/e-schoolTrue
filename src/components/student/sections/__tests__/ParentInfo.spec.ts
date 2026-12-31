@@ -154,6 +154,8 @@ describe('ParentInfo (autocomplete foyer)', () => {
     expect(wrapper.find('[data-testid="parent-badge-manual"]').exists()).toBe(true);
     expect(wrapper.find('[data-testid="parent-badge-manual"]').text()).toContain('Saisie manuelle');
     expect(wrapper.find('[data-testid="parent-badge"]').exists()).toBe(false);
+    // La recherche est vidée pour pouvoir retaper le même téléphone au 2e enfant.
+    expect((wrapper.find('input').element as HTMLInputElement).value).toBe('');
     wrapper.unmount();
   });
 });

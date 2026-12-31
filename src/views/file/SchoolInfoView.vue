@@ -3,6 +3,7 @@ import { ref, onMounted, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { ISchoolData, ISchoolServiceParams } from '@/types/school'
 import { IFileUpload } from '@/types/file'
+import PhotoEditorDialog from '@/components/common/PhotoEditorDialog.vue'
 
 // Constantes pour les pays — MAR:MAD, SEN:XOF, CAF:XAF, GIN:GNF (canonique backend).
 const countries = [
@@ -30,6 +31,8 @@ const initialSchoolInfo: ISchoolData = {
 const schoolInfo = ref<ISchoolData>({ ...initialSchoolInfo })
 const fileInput = ref<HTMLInputElement | null>(null)
 const logoPreview = ref<string>('')
+const logoEditorOpen = ref(false)
+const logoEditorSrc = ref('')
 const isLoading = ref(false)
 const isSaving = ref(false)
 const hasChanges = ref(false)
@@ -52,22 +55,27 @@ watch(schoolInfo, () => {
 const handleLogoChange = async (event: Event) => {
   const target = event.target as HTMLInputElement
   const file = target.files?.[0]
-
   if (!file) return
-
   if (!file.type.startsWith('image/')) {
     ElMessage.error('Veuillez sélectionner une image valide')
     return
   }
-
   if (file.size > 2 * 1024 * 1024) {
     ElMessage.error("La taille du logo ne doit pas dépasser 2 Mo (max 2 Mo).")
     return
   }
+  const reader = new FileReader()
+  reader.onload = () => {
+    logoEditorSrc.value = String(reader.result || '')
+    logoEditorOpen.value = true
+  }
+  reader.readAsDataURL(file)
+  if (fileInput.value) fileInput.value.value = ''
+}
 
-  // Stocker le fichier pour l'envoi ultérieur
-  schoolInfo.value.logoFile = file
-  logoPreview.value = URL.createObjectURL(file)
+function onLogoConfirm(payload: { dataUrl: string; file: File }) {
+  schoolInfo.value.logoFile = payload.file
+  logoPreview.value = payload.dataUrl
   hasChanges.value = true
 }
 
@@ -398,16 +406,27 @@ onMounted(loadSchoolInfo)
       </el-form>
     </el-card>
   </div>
+  <PhotoEditorDialog
+    v-model="logoEditorOpen"
+    :src="logoEditorSrc"
+    aspect="square"
+    title="Logo de l'établissement"
+    @confirm="onLogoConfirm"
+  />
 </template>
 
 <style scoped>
 .school-info-container {
   padding: 20px;
-  height: 100%;
+  /* FIX GLOBAL SCROLL : page scrollable (hauteur viewport - header). */
+  height: calc(100vh - 70px);
+  overflow-y: auto;
+  box-sizing: border-box;
+  background: var(--app-page-bg-color, #f5f5f5);
 }
 
 .school-info-card {
-  height: calc(100vh - 100px);
+  min-height: calc(100vh - 110px);
   display: flex;
   flex-direction: column;
 }

@@ -186,7 +186,8 @@
 import { ref, computed, onMounted, watch } from 'vue';
 import { ElMessage } from 'element-plus';
 import { Document, Loading, Warning, School, TrendCharts, Star, User } from '@element-plus/icons-vue';
-import { getAppreciation } from '@/utils/grade';
+import { getAppreciation, baseForLevel } from '@/utils/grade';
+import { getPrintAutoFitTag } from '@/utils/printHeader';
 import { useYearStore } from '@/stores/yearStore';
 
 interface AnnualDistinctions {
@@ -240,6 +241,8 @@ const currentPage = ref(1);
 const pageSize = ref(20);
 const classConfig = ref<{ finalGradeBase: number } | null>(null);
 const currentClass = ref<Grade | null>(null);
+const currentLevel = computed(() => (currentClass.value as any)?.level ?? (currentClass.value as any)?.type ?? null);
+const notationBase = computed(() => baseForLevel(currentLevel.value, classConfig.value?.finalGradeBase));
 const schoolInfo = ref<any>(null);
 const mainTeacherName = ref<string>('');
 
@@ -265,8 +268,8 @@ const classAverage = computed(() => {
 
 const generalAppreciation = computed(() => {
   const avg = classAverage.value;
-  const base = classConfig.value?.finalGradeBase || 20;
-  return getAppreciation(avg, base);
+  const base = notationBase.value;
+  return getAppreciation(avg, base, currentLevel.value);
 });
 
 const onPageChange = (page: number) => {
@@ -332,9 +335,11 @@ const loadGradeConfig = async (gradeId: number) => {
           schoolInfo.value.logo = `data:${logoResult.data.type};base64,${base64}`;
         }
       }
+      const syCfg = schoolYear.value || undefined;
       const configResult = await window.ipcRenderer.invoke('grade-config:get', {
         schoolId: schoolId,
-        classId: gradeId
+        classId: gradeId,
+        ...(syCfg ? { schoolYear: syCfg } : {}),
       });
 
       if (configResult.success && configResult.data) {
@@ -356,7 +361,7 @@ const statsTableData = computed(() => {
   const computeStats = (list: AnnualStudentRecord[]) => {
     const effectif = list.length;
     const presents = list.filter(r => r.annualAverage > 0).length;
-    const admis = list.filter(r => r.annualAverage >= 10).length;
+    const admis = list.filter(r => r.annualAverage >= notationBase.value / 2).length;
     return {
       effectif,
       presents,
@@ -397,7 +402,7 @@ watch(() => filters.value.gradeId, async (newGradeId) => {
 });
 
 const serializeForIPC = () => {
-  const base = classConfig.value?.finalGradeBase || 20;
+  const base = notationBase.value;
   const className = currentClass.value?.name || 'Toutes';
 
   const serializedSchoolInfo = schoolInfo.value ? {
@@ -432,6 +437,7 @@ const serializeForIPC = () => {
   const classInfo = {
     name: className,
     base: base,
+    level: currentLevel.value,
     mainTeacher: mainTeacherName.value || 'Non défini'
   };
 
@@ -719,6 +725,7 @@ const generatePVHtml = (data: any): string => {
       </table>
     </div>
   </div>
+${getPrintAutoFitTag()}
 </body>
 </html>`;
 };

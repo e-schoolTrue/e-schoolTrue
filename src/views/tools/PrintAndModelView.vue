@@ -229,6 +229,10 @@
               :decisions="previewDecisions"
               :annual-appreciation="previewAnnualAppreciation"
               :is-final-period="isFinalPeriod"
+              :level="selectedClassLevel"
+              :base="notationBase"
+              :period-averages="previewPeriodAverages"
+              :periods="periods"
             />
               </div>
             </div>
@@ -315,7 +319,8 @@ import {
 import BulletinTemplateOne from '@/components/bulletin/templates/BulletinTemplateOne.vue';
 import BulletinTemplateTwo from '@/components/bulletin/templates/BulletinTemplateTwo.vue';
 import BulletinConfigDialog from '@/components/bulletin/BulletinConfigDialog.vue';
-import { getAppreciation, formatNumber } from '@/utils/grade';
+import { getAppreciation, formatNumber, baseForLevel, isPrimaryLevel, evaluateAnnual } from '@/utils/grade';
+import { getPrintAutoFitTag } from '@/utils/printHeader';
 import { useYearStore } from '@/stores/yearStore';
 
 // --- Helpers ---
@@ -395,10 +400,17 @@ const studentGradesStatus = reactive<Record<number, 'none' | 'partial' | 'comple
 const courses = ref<any[]>([]); // Liste des matières de la classe
 const schoolId = ref(1);
 
+// Scope année courante pour toutes les DONNÉES affichées (jamais référentiels grade/course/school).
+function scopedYear(): string | undefined {
+  try { return useYearStore().currentSchoolYear || undefined } catch { return undefined }
+  }
+
 // Données de synthèse annuelle
 const previewSemester1Average = ref<number | undefined>(undefined);
 const previewSemester2Average = ref<number | undefined>(undefined);
 const previewAnnualAverage = ref<number | undefined>(undefined);
+const previewPeriodAverages = ref<number[]>([]);
+const classGradeBase = ref<number | null>(null);
 const previewAnnualRank = ref<number | undefined>(undefined);
 const previewClassHighestAnnual = ref<number | undefined>(undefined);
 const previewClassLowestAnnual = ref<number | undefined>(undefined);
@@ -472,7 +484,14 @@ const isIndeterminate = computed(() =>
   selectedStudentIds.value.length > 0 && selectedStudentIds.value.length < students.value.length
 );
 
+const selectedClassLevel = computed(() => {
+  const cls = classes.value.find((c: any) => c.id === selectedClassId.value) as any;
+  return cls?.level ?? cls?.type ?? null;
+});
+const notationBase = computed(() => baseForLevel(selectedClassLevel.value, classGradeBase.value));
 const currentTemplateComponent = computed(() => {
+  // Primaire / préscolaire : toujours le bulletin primaire (sans note de cours, /10).
+  if (isPrimaryLevel(selectedClassLevel.value)) return BulletinTemplateOne;
   const tmpl = templates.find(t => t.id === selectedTemplateId.value);
   return tmpl ? tmpl.component : BulletinTemplateOne;
 });
@@ -570,11 +589,21 @@ const onClassChange = async () => {
     /* périodes globales conservées */
   }
 
+  classGradeBase.value = null;
+  try {
+    const cfgRes = await window.ipcRenderer.invoke('grade-config:get', {
+      schoolId: schoolInfo.value?.id || schoolId.value,
+      classId: selectedClassId.value,
+      ...(scopedYear() ? { schoolYear: scopedYear() } : {}),
+    });
+    classGradeBase.value = cfgRes?.success && cfgRes?.data?.finalGradeBase ? Number(cfgRes.data.finalGradeBase) : null;
+  } catch { classGradeBase.value = null; }
   loading.value = true;
   try {
-    // Charger en parallèle les élèves et les matières de la classe
+    // Charger en parallèle les élèves (scopés année) et les matières de la classe (référentiel global).
+    const syForStudents = scopedYear();
     const [studentsRes, coursesRes] = await Promise.all([
-      window.ipcRenderer.invoke('student:getByGrade', selectedClassId.value),
+      window.ipcRenderer.invoke('student:getByGrade', syForStudents ? { gradeId: selectedClassId.value, schoolYear: syForStudents } : selectedClassId.value),
       window.ipcRenderer.invoke('course:getByGrade', selectedClassId.value),
     ]);
 
@@ -601,10 +630,11 @@ const onPeriodChange = async () => {
 
   periodLoading.value = true;
 
-  // Charger les absences de la classe uniquement quand une période est choisie
+  // Charger les absences de la classe uniquement quand une période est choisie — scopé année.
   if (absencesByStudent.value.length === 0) {
     try {
-      const absencesRes = await window.ipcRenderer.invoke('absence:getTotalAbsencesGroupedByStudent', selectedClassId.value);
+      const syAbs = scopedYear();
+      const absencesRes = await window.ipcRenderer.invoke('absence:getTotalAbsencesGroupedByStudent', syAbs ? { gradeId: selectedClassId.value, schoolYear: syAbs } : selectedClassId.value);
       if (absencesRes && Array.isArray(absencesRes)) {
         absencesByStudent.value = absencesRes;
       }
@@ -640,10 +670,12 @@ const loadStudentRankings = async () => {
   
   
   try {
+    const syRank = scopedYear();
     const rankingsRes = await window.ipcRenderer.invoke('gradeEntry:getClassRankings', {
       classId: selectedClassId.value,
       schoolId: schoolInfo.value?.id || schoolId.value,
-      period: selectedPeriod.value
+      period: selectedPeriod.value,
+      ...(syRank ? { schoolYear: syRank } : {}),
     });
     
       
@@ -688,11 +720,13 @@ const loadStudentRankings = async () => {
 
 const checkStudentGradesStatus = async (studentId: number) => {
   try {
+    const syAvg = scopedYear();
     const res = await window.ipcRenderer.invoke('gradeEntry:getStudentAverages', {
       studentId,
       classId: selectedClassId.value,
       schoolId: schoolInfo.value?.id || schoolId.value,
-      period: selectedPeriod.value
+      period: selectedPeriod.value,
+      ...(syAvg ? { schoolYear: syAvg } : {}),
     });
 
     if (res.success && res.data) {
@@ -743,22 +777,25 @@ const loadStudentGradesForPreview = async (student: Student) => {
     const gradesResults: GradeData[] = [];
     
      for (const course of courses.value) {
-        // Recalculer la moyenne (sans cache)
+        // Recalculer la moyenne (sans cache) — scopé année.
+        const syCalc = scopedYear();
         const avgRes = await window.ipcRenderer.invoke('gradeEntry:calculate', {
           studentId: student.id,
           courseId: course.id,
           classId: selectedClassId.value,
           schoolId: schoolInfo.value?.id || schoolId.value,
-          period: selectedPeriod.value
+          period: selectedPeriod.value,
+          ...(syCalc ? { schoolYear: syCalc } : {}),
         });
 
        if (avgRes.success && avgRes.data) {
-         // Récupérer le professeur enseignant cette matière dans cette classe
+         // Récupérer le professeur enseignant cette matière dans cette classe — scopé année.
          let professorName = '';
          try {
            const profRes = await window.ipcRenderer.invoke('professor:getByCourseAndGrade', {
              courseId: course.id,
-             gradeId: selectedClassId.value
+             gradeId: selectedClassId.value,
+             ...(syCalc ? { schoolYear: syCalc } : {}),
            });
 
 
@@ -801,7 +838,7 @@ const loadStudentGradesForPreview = async (student: Student) => {
             average: avgRes.data.finalAverage,
             classAverage: classAverage,
             examAverage: examAverage,
-            appreciation: getAppreciation(avgRes.data.finalAverage),
+            appreciation: getAppreciation(isPrimaryLevel(selectedClassLevel.value) && examAverage > 0 ? examAverage : avgRes.data.finalAverage, notationBase.value, selectedClassLevel.value),
             professorName,
             categoryGrades
           });
@@ -853,137 +890,97 @@ const loadStudentGradesForPreview = async (student: Student) => {
   }
  };
 
-const findPreviousPeriod = (current: string): string | null => {
-  const idx = periods.value.indexOf(current);
-  if (idx > 0) {
-    return periods.value[idx - 1];
-  }
-  const fallback = periods.value.find(p => {
-    const lower = p.toLowerCase();
-    return lower.includes('1') || lower.includes('premier');
-  });
-  return fallback || null;
-};
+
 
 const loadAnnualData = async (student: Student, currentGrades: GradeData[]) => {
   try {
-    // 1. Calculer la moyenne générale du S2 (période actuelle)
-    const s2TotalWeighted = currentGrades.reduce((sum, g) => sum + g.average * (g.coefficient || 1), 0);
-    const s2TotalCoef = currentGrades.reduce((sum, g) => sum + (g.coefficient || 1), 0);
-    const s2Average = s2TotalCoef > 0 ? s2TotalWeighted / s2TotalCoef : 0;
-    previewSemester2Average.value = Math.round(s2Average * 100) / 100;
-
-    // 2. Trouver la période précédente
-    const prevPeriod = findPreviousPeriod(selectedPeriod.value!);
-    if (!prevPeriod) {
-      previewSemester1Average.value = undefined;
-      previewAnnualAverage.value = previewSemester2Average.value;
-      previewAnnualRank.value = previewRank.value;
-      return;
-    }
-
-    // 3. Charger les notes du S1 pour l'élève
-    const s1Grades: GradeData[] = [];
-    for (const course of courses.value) {
-      const avgRes = await window.ipcRenderer.invoke('gradeEntry:calculate', {
-        studentId: student.id,
-        courseId: course.id,
-        classId: selectedClassId.value,
-        schoolId: schoolInfo.value?.id || schoolId.value,
-        period: prevPeriod
-      });
-      if (avgRes.success && avgRes.data && avgRes.data.finalAverage > 0) {
-        const s1TypeForName = (course as any).type || course.grades?.[0]?.type || (course as any).grade?.type || '';
-        const s1TypeLabel = s1TypeForName ? String(s1TypeForName).charAt(0).toUpperCase() + String(s1TypeForName).slice(1).toLowerCase() : '';
-        const s1CoeffForName = course.coefficient ? `, ${course.coefficient}` : '';
-        const s1DisplayName = s1TypeLabel ? `${course.name} (${s1TypeLabel}${s1CoeffForName})` : (s1CoeffForName ? `${course.name} (${s1CoeffForName.slice(2)})` : course.name);
-        s1Grades.push({
-          courseId: course.id,
-          courseName: s1DisplayName,
-          coefficient: course.coefficient || 1,
-          average: avgRes.data.finalAverage,
-          classAverage: 0,
-          examAverage: 0,
-          appreciation: '',
-          professorName: '',
-          categoryGrades: []
-        });
-      }
-    }
-
-    // 4. Calculer la moyenne générale du S1
-    const s1TotalWeighted = s1Grades.reduce((sum, g) => sum + g.average * (g.coefficient || 1), 0);
-    const s1TotalCoef = s1Grades.reduce((sum, g) => sum + (g.coefficient || 1), 0);
-    const s1Average = s1TotalCoef > 0 ? s1TotalWeighted / s1TotalCoef : 0;
-    previewSemester1Average.value = Math.round(s1Average * 100) / 100;
-
-    // 5. Calculer la moyenne annuelle
-    const annualAvg = (s1Average + s2Average) / 2;
-    previewAnnualAverage.value = Math.round(annualAvg * 100) / 100;
-
-    // 6. Charger les classements des deux périodes
-    const [s1RankingsRes, s2RankingsRes] = await Promise.all([
-      window.ipcRenderer.invoke('gradeEntry:getClassRankings', {
-        classId: selectedClassId.value,
-        schoolId: schoolInfo.value?.id || schoolId.value,
-        period: prevPeriod
-      }),
-      window.ipcRenderer.invoke('gradeEntry:getClassRankings', {
-        classId: selectedClassId.value,
-        schoolId: schoolInfo.value?.id || schoolId.value,
-        period: selectedPeriod.value
-      })
-    ]);
-
-    // 7. Calculer le rang annuel approximatif
-    if (s1RankingsRes.success && s1RankingsRes.data && s2RankingsRes.success && s2RankingsRes.data) {
-      const annualAverages = new Map<number, number>();
-
-      for (const r1 of s1RankingsRes.data) {
-        const sid = Number(r1.studentId);
-        const r2 = s2RankingsRes.data.find((r: any) => Number(r.studentId) === sid);
-        if (r2) {
-          annualAverages.set(sid, (r1.generalAverage + r2.generalAverage) / 2);
-        } else {
-          annualAverages.set(sid, r1.generalAverage);
+    const base = notationBase.value;
+    const level = selectedClassLevel.value;
+    const list = periods.value.length > 0 ? periods.value : ['Trimestre 1', 'Trimestre 2', 'Trimestre 3'];
+    const currentPeriod = selectedPeriod.value || '';
+    const periodAverages: number[] = [];
+    for (const p of list) {
+      let grades: GradeData[] = [];
+      if (p === currentPeriod) {
+        grades = currentGrades;
+      } else {
+        for (const course of courses.value) {
+          try {
+            const avgRes = await window.ipcRenderer.invoke('gradeEntry:calculate', {
+              studentId: student.id,
+              courseId: course.id,
+              classId: selectedClassId.value,
+              schoolId: schoolInfo.value?.id || schoolId.value,
+              period: p,
+              ...(scopedYear() ? { schoolYear: scopedYear() } : {}),
+            });
+            if (avgRes.success && avgRes.data && avgRes.data.finalAverage > 0) {
+              grades.push({
+                courseId: course.id,
+                courseName: course.name,
+                coefficient: course.coefficient || 1,
+                average: avgRes.data.finalAverage,
+                classAverage: 0,
+                examAverage: 0,
+                appreciation: '',
+                professorName: '',
+                categoryGrades: []
+              } as any);
+            }
+          } catch { /* ignore */ }
         }
       }
+      const totalW = grades.reduce((s, g) => s + Number(g.average || 0) * (g.coefficient || 1), 0);
+      const totalC = grades.reduce((s, g) => s + (g.coefficient || 1), 0);
+      periodAverages.push(grades.length > 0 && totalC > 0 ? Math.round((totalW / totalC) * 100) / 100 : -1);
+    }
+    previewPeriodAverages.value = periodAverages;
+    const valid = periodAverages.filter(a => a !== -1);
+    const annualAvg = valid.length > 0
+      ? Math.round((valid.reduce((s, v) => s + v, 0) / valid.length) * 100) / 100
+      : 0;
+    previewAnnualAverage.value = annualAvg;
+    previewSemester1Average.value = periodAverages[0] !== undefined && periodAverages[0] !== -1 ? periodAverages[0] : undefined;
+    const lastVal = periodAverages[periodAverages.length - 1];
+    previewSemester2Average.value = lastVal !== undefined && lastVal !== -1 ? lastVal : undefined;
+    previewAnnualAppreciation.value = getAppreciation(annualAvg, base, level);
+    previewDecisions.value = evaluateAnnual(annualAvg, base, level).decisions;
 
-      for (const r2 of s2RankingsRes.data) {
-        const sid = Number(r2.studentId);
-        if (!annualAverages.has(sid)) {
-          annualAverages.set(sid, r2.generalAverage);
+    const results = await Promise.all(list.map(p => window.ipcRenderer.invoke('gradeEntry:getClassRankings', {
+      classId: selectedClassId.value,
+      schoolId: schoolInfo.value?.id || schoolId.value,
+      period: p,
+      ...(scopedYear() ? { schoolYear: scopedYear() } : {}),
+    }).catch(() => null)));
+    const perStudent = new Map<number, number[]>();
+    for (const res of results) {
+      if (res?.success && Array.isArray(res.data)) {
+        for (const r of res.data) {
+          const sid = Number(r.studentId);
+          if (!Number.isFinite(sid)) continue;
+          const arr = perStudent.get(sid) ?? [];
+          arr.push(Number(r.generalAverage) || 0);
+          perStudent.set(sid, arr);
         }
       }
-
-      const sorted = Array.from(annualAverages.entries()).sort((a, b) => b[1] - a[1]);
-      const studentId = Number(student.id);
-      const annualRankIndex = sorted.findIndex(([sid]) => sid === studentId);
-      if (annualRankIndex >= 0) {
-        previewAnnualRank.value = annualRankIndex + 1;
-      }
-
-      if (sorted.length > 0) {
-        previewClassHighestAnnual.value = Math.round(sorted[0][1] * 100) / 100;
-        previewClassLowestAnnual.value = Math.round(sorted[sorted.length - 1][1] * 100) / 100;
-      }
     }
-
-    // 8. Déterminer les décisions du conseil de classe
-    previewAnnualAppreciation.value = getAppreciation(annualAvg);
-    previewDecisions.value = {
-      honors: annualAvg >= 16,
-      admitted: annualAvg >= 10,
-      session: annualAvg >= 8 && annualAvg < 10,
-      repeat: annualAvg < 8,
-      excluded: false  // Force always false - manual only
-    };
+    const annualAverages = new Map<number, number>();
+    perStudent.forEach((vals, sid) => {
+      if (vals.length > 0) {
+        annualAverages.set(sid, Math.round((vals.reduce((s, v) => s + v, 0) / vals.length) * 100) / 100);
+      }
+    });
+    const sorted = Array.from(annualAverages.entries()).sort((a, b) => b[1] - a[1]);
+    const idx = sorted.findIndex(([sid]) => sid === Number(student.id));
+    previewAnnualRank.value = idx >= 0 ? idx + 1 : previewRank.value;
+    if (sorted.length > 0) {
+      previewClassHighestAnnual.value = Math.round(sorted[0][1] * 100) / 100;
+      previewClassLowestAnnual.value = Math.round(sorted[sorted.length - 1][1] * 100) / 100;
+    }
   } catch (error) {
     console.error('Erreur chargement données annuelles:', error);
-    previewSemester1Average.value = undefined;
     previewAnnualAverage.value = previewSemester2Average.value;
     previewAnnualRank.value = previewRank.value;
-    previewDecisions.value = undefined;
   }
 };
 
@@ -1243,7 +1240,8 @@ const generateBulletinsHtml = async (studentsData: { student: Student; grades: G
     <body>
       <button class="print-button no-print" onclick="window.print()">🖨️ Imprimer les bulletins</button>
       ${bulletinPages.join('\n')}
-    </body>
+    ${getPrintAutoFitTag()}
+</body>
     </html>
   `;
 };
@@ -1253,11 +1251,22 @@ const generateBulletinHtml = async (data: { student: Student; grades: GradeData[
 
 
 
-  // Calculer les données nécessaires
-  const processedGrades = grades.map(g => ({
-    ...g,
-    weightedValue: g.average * (g.coefficient || 1)
-  }));
+  // Primaire : bulletin sans note de cours, note de composition sur la base de la classe.
+  const primaryMode = isPrimaryLevel(selectedClassLevel.value);
+  const printBase = notationBase.value;
+  const printLevel = selectedClassLevel.value;
+  const periodAverages: number[] = (data as any).periodAverages || [];
+  const processedGrades = grades.map(g => {
+    const note = primaryMode
+      ? Number((g.examAverage && g.examAverage > 0 ? g.examAverage : g.average) || 0)
+      : Number(g.average || 0);
+    return {
+      ...g,
+      average: note,
+      appreciation: primaryMode ? getAppreciation(note, printBase, printLevel) : (g.appreciation || getAppreciation(note, printBase, printLevel)),
+      weightedValue: note * (g.coefficient || 1)
+    };
+  });
 
 
   // Extraire toutes les catégories uniques
@@ -1282,7 +1291,7 @@ const generateBulletinHtml = async (data: { student: Student; grades: GradeData[
   const nonExamCategories = categoryColumns.filter(c => c.isExam === false);
 
   // Fallback: si pas de catégories non-examen, ne pas afficher de colonnes
-  const finalCategories = nonExamCategories.length > 0 ? nonExamCategories : [];
+  const finalCategories = primaryMode ? [] : (nonExamCategories.length > 0 ? nonExamCategories : []);
 
   const totalCoefficients = processedGrades.reduce((sum, g) => sum + (g.coefficient || 1), 0);
   const totalWeightedPoints = processedGrades.reduce((sum, g) => sum + g.weightedValue, 0);
@@ -1295,22 +1304,42 @@ const generateBulletinHtml = async (data: { student: Student; grades: GradeData[
   const logoUrl = schoolInfo.value?.logo?.url || '';
 
   const showAnnual = isFinalPeriod || (semester1Average !== undefined && semester1Average !== null);
-  const computedAnnualAvg = annualAverage !== undefined && annualAverage !== null ? annualAverage : ((semester1Average || 0) + (semester2Average || 0)) / 2;
+  let computedAnnualAvg = annualAverage !== undefined && annualAverage !== null
+    ? annualAverage
+    : ((semester1Average || 0) + (semester2Average || 0)) / 2;
+  if (primaryMode && annualAverage === undefined && periodAverages.length > 0) {
+    const validPeriods = periodAverages.filter(a => a !== -1 && a != null);
+    if (validPeriods.length > 0) computedAnnualAvg = validPeriods.reduce((s, v) => s + v, 0) / validPeriods.length;
+  }
+  const derivedDecisions = primaryMode ? evaluateAnnual(computedAnnualAvg, printBase, printLevel).decisions : null;
   const annualDecisionState = {
-    honors: decisions?.honors || false,
-    admitted: decisions?.admitted || false,
-    session: decisions?.session || false,
-    repeat: decisions?.repeat || false,
-    excluded: decisions?.excluded || false
+    honors: decisions?.honors ?? derivedDecisions?.honors ?? false,
+    admitted: decisions?.admitted ?? derivedDecisions?.admitted ?? false,
+    session: decisions?.session ?? derivedDecisions?.session ?? false,
+    repeat: decisions?.repeat ?? derivedDecisions?.repeat ?? false,
+    excluded: decisions?.excluded ?? derivedDecisions?.excluded ?? false
   };
-  const decisionLabelsMap: Record<string, string> = {
-    honors: 'Tableau d\'honneur',
+  const decisionLabelsMap: Record<string, string> = primaryMode ? {
+    honors: "Tableau d'honneur",
+    admitted: 'Admis(e)',
+    session: 'Session',
+    repeat: 'Ajourné(e)',
+    excluded: 'Exclusion'
+  } : {
+    honors: "Tableau d'honneur",
     admitted: 'Admis(e) en classe Sup',
     session: 'Session',
     repeat: 'Redouble',
     excluded: 'Exclusion'
   };
-  const getAnnualAppreciation = () => annualAppreciation || getAppreciation(computedAnnualAvg);
+  const getAnnualAppreciation = () => annualAppreciation || getAppreciation(computedAnnualAvg, printBase, printLevel);
+
+  if (primaryMode) {
+    return generatePrimaryTemplateHtml(student, processedGrades, generalAverage, totalCoefficients, totalWeightedPoints,
+      primaryColor, secondaryColor, periodLabel, logoUrl, absences, rank, totalStudents, classAverage,
+      showAnnual, semester1Average, semester2Average, computedAnnualAvg, annualRank, classHighestAnnual,
+      classLowestAnnual, annualDecisionState, getAnnualAppreciation, decisionLabelsMap, periodAverages);
+  }
 
   // Générer le HTML selon le template sélectionné
   if (selectedTemplateId.value === 'template2') {
@@ -1318,6 +1347,89 @@ const generateBulletinHtml = async (data: { student: Student; grades: GradeData[
   } else {
     return generateTemplate1Html(student, processedGrades, generalAverage, totalCoefficients, totalWeightedPoints, totalAveragePoints, primaryColor, secondaryColor, periodLabel, logoUrl, absences, rank, totalStudents, classAverage, finalCategories, showAnnual, semester1Average, semester2Average, computedAnnualAvg, annualRank, classHighestAnnual, classLowestAnnual, annualDecisionState, getAnnualAppreciation, decisionLabelsMap);
   }
+};
+
+const generatePrimaryTemplateHtml = (student: any, processedGrades: any[], generalAverage: number, totalCoefficients: number, totalWeightedPoints: number, primaryColor: string, _secondaryColor: string, periodLabel: string, logoUrl: string, absences: number = 0, rank: number = 0, totalStudents: number = 0, classAverage: number = 0, showAnnual: boolean = false, _semester1Average?: number, _semester2Average?: number, computedAnnualAvg: number = 0, annualRank?: number, classHighestAnnual?: number, classLowestAnnual?: number, annualDecisionState?: any, getAnnualAppreciation?: () => string, decisionLabelsMap?: Record<string, string>, periodAverages: number[] = []) => {
+  const cData = getCountryData();
+  const base = notationBase.value;
+  const level = selectedClassLevel.value;
+  const esc = escapeHtml;
+  const school = schoolInfo.value || {};
+  let h = '<div class="bulletin-page primary-bulletin">';
+  h += '<style>';
+  h += '.primary-bulletin{font-family:Inter,Arial,sans-serif;color:#333;font-size:9px;}';
+  h += '.pb-head{display:flex;justify-content:space-between;align-items:flex-start;border-bottom:2px solid #eee;padding-bottom:5px;margin-bottom:6px;}';
+  h += '.pb-head h2{font-size:13px;margin:0;text-transform:uppercase;color:' + primaryColor + ';}';
+  h += '.pb-head p{margin:0;font-size:8.5px;color:#555;}';
+  h += '.pb-title{text-align:center;font-size:14px;font-weight:700;text-transform:uppercase;border:2px solid ' + primaryColor + ';color:' + primaryColor + ';display:inline-block;padding:4px 10px;margin:0 0 4px;}';
+  h += '.pb-info{display:grid;grid-template-columns:1fr 1fr;gap:3px 10px;background:#f8f9fa;border-left:4px solid ' + primaryColor + ';padding:6px 8px;margin-bottom:7px;font-size:9px;}';
+  h += '.pb-table{width:100%;border-collapse:collapse;margin-bottom:8px;}';
+  h += '.pb-table th{background:' + primaryColor + ';color:#fff;border:1px solid #d0d0d0;padding:4px 5px;font-size:8px;text-transform:uppercase;}';
+  h += '.pb-table td{border:1px solid #d0d0d0;padding:4px 5px;font-size:9px;}';
+  h += '.pb-table tfoot td{font-weight:700;background:#f8f9fa;}';
+  h += '.pb-annual{border:1px solid #d0d0d0;margin-bottom:8px;}';
+  h += '.pb-annual .pb-atitle{background:' + primaryColor + ';color:#fff;text-align:center;font-weight:700;padding:4px;font-size:10px;text-transform:uppercase;}';
+  h += '.pb-annual table{width:100%;border-collapse:collapse;}';
+  h += '.pb-annual th,.pb-annual td{border:1px solid #d0d0d0;padding:3px 4px;font-size:8.5px;text-align:center;}';
+  h += '.pb-foot{display:flex;justify-content:space-between;gap:8px;font-size:9px;margin-top:6px;}';
+  h += '.pb-sign{display:flex;justify-content:space-between;margin-top:14px;font-size:9px;}';
+  h += '.pb-sign div{width:40%;text-align:center;}';
+  h += '</style>';
+  h += '<div class="pb-head"><div>';
+  if (logoUrl) h += '<img src="' + logoUrl + '" style="max-width:52px;max-height:52px;margin-bottom:4px;" />';
+  h += '<h2>' + esc(school.name || '') + '</h2>';
+  if (school.address) h += '<p>' + esc(school.address) + '</p>';
+  if (school.town) h += '<p>' + esc(school.town) + '</p>';
+  if (school.phone) h += '<p>Tél : ' + esc(school.phone) + '</p>';
+  if (school.email) h += '<p>Email : ' + esc(school.email) + '</p>';
+  h += '</div><div style="text-align:right;">';
+  h += '<h2 class="pb-title" style="font-size:11px;border:none;padding:0;margin:0 0 3px;">' + esc(cData.countryName) + '</h2>';
+  h += '<p>' + esc(cData.motto) + '</p><p>' + esc(cData.ministry) + '</p><p>' + esc(cData.inspection) + '</p>';
+  h += '</div></div>';
+  h += '<div style="text-align:center;margin-bottom:6px;"><h1 class="pb-title">Bulletin de notes du ' + esc(periodLabel.toUpperCase()) + '</h1><div style="font-size:9px;text-align:right;">Année scolaire : ' + esc(currentYear.value) + '</div></div>';
+  h += '<div class="pb-info">';
+  h += '<div><b>Nom & Prénom :</b> ' + esc(student.lastname || '') + ' ' + esc(student.firstname || '') + '</div>';
+  h += '<div><b>Matricule :</b> ' + esc(student.matricule || '') + '</div>';
+  h += '<div><b>Classe :</b> ' + esc(student.grade?.name || '') + '</div>';
+  h += '<div><b>Date de naissance :</b> ' + esc(formatBirthDay(student.birthDay)) + '</div>';
+  h += '<div><b>Genre :</b> ' + (student.sex === 'male' ? 'Masculin' : student.sex === 'female' ? 'Féminin' : '-') + '</div>';
+  h += '<div><b>Moyenne générale :</b> ' + formatNumber(generalAverage) + ' / ' + base + '</div>';
+  h += '</div>';
+  h += '<table class="pb-table"><thead><tr><th>Matière</th><th>Coef.</th><th>Note / ' + base + '<br>(Composition)</th><th>Points</th><th>Appréciation</th></tr></thead><tbody>';
+  for (const g of processedGrades) {
+    const note = Number(g.average || 0);
+    const appr = g.appreciation || getAppreciation(note, base, level);
+    const color = note < base * 0.5 ? 'color:#dc2626;' : (note >= base * 0.7 ? 'color:#16a34a;' : '');
+    h += '<tr><td>' + esc(g.courseName || '') + '</td><td style="text-align:center;">' + (g.coefficient || 1) + '</td>';
+    h += '<td style="text-align:center;font-weight:700;' + color + '">' + formatNumber(note) + '</td>';
+    h += '<td style="text-align:center;">' + formatNumber(g.weightedValue) + '</td><td style="font-style:italic;">' + esc(appr) + '</td></tr>';
+  }
+  h += '</tbody><tfoot><tr><td>TOTAL</td><td style="text-align:center;">' + totalCoefficients + '</td><td></td><td style="text-align:center;">' + formatNumber(totalWeightedPoints) + '</td><td></td></tr>';
+  h += '<tr><td colspan="2" style="text-align:right;">MOYENNE GÉNÉRALE</td><td colspan="2" style="text-align:center;font-size:12px;color:' + primaryColor + ';">' + formatNumber(generalAverage) + ' / ' + base + '</td><td></td></tr></tfoot></table>';
+  if (showAnnual) {
+    const cols = periods.value.length > 0 ? periods.value : ['Trimestre 1', 'Trimestre 2', 'Trimestre 3'];
+    let heads = '';
+    let vals = '';
+    cols.forEach((name, idx) => {
+      const v = periodAverages[idx];
+      heads += '<th>' + esc(name) + '</th>';
+      vals += '<td>' + (v === undefined || v === -1 || v == null ? '-' : formatNumber(v)) + '</td>';
+    });
+    h += '<div class="pb-annual"><div class="pb-atitle">Moyenne annuelle</div><table><thead><tr>' + heads + "<th>Du plus fort</th><th>De l'élève</th><th>Du plus faible</th></tr></thead>";
+    h += '<tbody><tr>' + vals + '<td>' + formatNumber(classHighestAnnual) + '</td><td><b>' + formatNumber(computedAnnualAvg) + ' / ' + base + '</b></td><td>' + formatNumber(classLowestAnnual) + '</td></tr></tbody></table>';
+    h += '<div style="padding:5px 6px;font-size:9px;"><b>Rang annuel :</b> ' + (annualRank ? annualRank + (annualRank === 1 ? 'er' : 'ème') : '-') + ' / ' + totalStudents + ' &nbsp; <b>Appréciation :</b> ' + esc((getAnnualAppreciation && getAnnualAppreciation()) || getAppreciation(computedAnnualAvg, base, level)) + '</div>';
+    let dec = '';
+    if (decisionLabelsMap) {
+      Object.keys(decisionLabelsMap).forEach((k) => {
+        dec += '<span style="display:inline-block;margin-right:10px;">' + (annualDecisionState && annualDecisionState[k] ? '[x] ' : '[ ] ') + esc(decisionLabelsMap[k]) + '</span>';
+      });
+    }
+    h += '<div style="padding:0 6px 6px;font-size:8.5px;"><b>Décisions du Conseil de Classe :</b> ' + dec + '</div></div>';
+  }
+  h += '<div class="pb-foot"><span><b>Rang :</b> ' + (rank ? rank + (rank === 1 ? 'er' : 'ème') : '-') + ' / ' + totalStudents + '</span><span><b>Moyenne de la classe :</b> ' + formatNumber(classAverage) + ' / ' + base + '</span><span><b>Absences :</b> ' + absences + ' h</span></div>';
+  h += '<div class="pb-sign"><div>' + esc(colorOptions.signatoryLeft) + '<div style="height:30px;"></div></div><div>' + esc(colorOptions.signatoryRight) + '<div style="height:30px;"></div></div></div>';
+  h += '</div>';
+  return h;
 };
 
 const generateTemplate1Html = (student: Student, processedGrades: any[], generalAverage: number, totalCoefficients: number, totalWeightedPoints: number, totalAveragePoints: number = 0, primaryColor: string, secondaryColor: string, periodLabel: string, logoUrl: string, absences: number = 0, rank: number = 0, totalStudents: number = 0, classAverage: number = 0, categoryColumns: { code: string; name: string; isExam: boolean }[] = [], showAnnual: boolean = false, semester1Average?: number, semester2Average?: number, computedAnnualAvg: number = 0, annualRank?: number, classHighestAnnual?: number, classLowestAnnual?: number, annualDecisionState?: any, getAnnualAppreciation?: () => string, decisionLabelsMap?: Record<string, string>) => {
@@ -2550,23 +2662,26 @@ const handlePrint = async () => {
       const studentGrades: GradeData[] = [];
       let missingCourses = 0;
 
-      // Recalculer les moyennes pour chaque matière (sans cache)
+      // Recalculer les moyennes pour chaque matière (sans cache) — scopé année.
+      const syBatch = scopedYear();
       for (const course of courses.value) {
         const avgRes = await window.ipcRenderer.invoke('gradeEntry:calculate', {
           studentId: student.id,
           courseId: course.id,
           classId: selectedClassId.value,
           schoolId: schoolInfo.value?.id || schoolId.value,
-          period: selectedPeriod.value
+          period: selectedPeriod.value,
+          ...(syBatch ? { schoolYear: syBatch } : {}),
         });
 
         if (avgRes.success && avgRes.data && avgRes.data.finalAverage > 0) {
-          // Récupérer le professeur enseignant cette matière dans cette classe
+          // Récupérer le professeur enseignant cette matière dans cette classe — scopé année.
           let professorName = '';
           try {
             const profRes = await window.ipcRenderer.invoke('professor:getByCourseAndGrade', {
               courseId: course.id,
-              gradeId: selectedClassId.value
+              gradeId: selectedClassId.value,
+              ...(syBatch ? { schoolYear: syBatch } : {}),
             });
             
              if (profRes.success && profRes.data) {
@@ -2606,7 +2721,7 @@ const handlePrint = async () => {
               average: avgRes.data.finalAverage,
               classAverage: classAverage,
               examAverage: examAverage,
-              appreciation: getAppreciation(avgRes.data.finalAverage),
+              appreciation: getAppreciation(isPrimaryLevel(selectedClassLevel.value) && examAverage > 0 ? examAverage : avgRes.data.finalAverage, notationBase.value, selectedClassLevel.value),
               professorName,
               categoryGrades
             });
@@ -2666,6 +2781,7 @@ const handlePrint = async () => {
         await loadAnnualData(student, studentGrades);
 
         annualData = {
+          periodAverages: [...previewPeriodAverages.value],
           semester1Average: previewSemester1Average.value,
           semester2Average: previewSemester2Average.value,
           annualAverage: previewAnnualAverage.value,

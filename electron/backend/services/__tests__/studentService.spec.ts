@@ -21,6 +21,7 @@ import { DashboardService } from '../dashboardService'
 function createMockQb(students: any[], total: number) {
   const qb: any = {
     leftJoinAndSelect: vi.fn().mockReturnThis(),
+    leftJoin: vi.fn().mockReturnThis(),
     where: vi.fn().mockReturnThis(),
     andWhere: vi.fn().mockReturnThis(),
     orWhere: vi.fn().mockReturnThis(),
@@ -228,9 +229,10 @@ describe('StudentService', () => {
 
     expect(mockStudentRepo.createQueryBuilder).toHaveBeenCalledWith('student')
     expect(qb.where).toHaveBeenCalledWith(
-      "LOWER(student.firstname || ' ' || student.lastname) LIKE :searchName",
-      { searchName: '%john%' } // lowercased
+      expect.stringContaining("LOWER(student.firstname || ' ' || student.lastname) LIKE :searchName"),
+      expect.objectContaining({ searchName: '%john%' })
     )
+    expect(qb.leftJoin).toHaveBeenCalledWith('student.parent', 'parent')
     expect(qb.andWhere).toHaveBeenCalledWith('student.grade.id = :gradeId', { gradeId: 5 })
     expect(qb.skip).toHaveBeenCalledWith(10) // (2-1)*10
     expect(qb.take).toHaveBeenCalledWith(10)
@@ -238,13 +240,36 @@ describe('StudentService', () => {
     expect(result.total).toBe(2)
   })
 
-  it('4b. getAllStudents without filters skips where clauses', async () => {
+  it('4a. getAllStudents recherche téléphone/matricule normalisée (serveur, pas filtre client)', async () => {
+    const qb = createMockQb([], 0)
+    mockStudentRepo.createQueryBuilder.mockReturnValue(qb)
+    await service.getAllStudents({
+      page: 1,
+      pageSize: 20,
+      filters: { studentFullName: '622 60 39 56' },
+    })
+    const [sql, params] = qb.where.mock.calls[0]
+    expect(sql).toContain("LOWER(COALESCE(student.matricule,'')) LIKE :searchName")
+    expect(sql).toContain("LOWER(COALESCE(student.famillyPhone,'')) LIKE :searchName")
+    expect(sql).toContain("LOWER(COALESCE(student.personalPhone,'')) LIKE :searchName")
+    expect(sql).toContain("LOWER(COALESCE(parent.famillyPhone,'')) LIKE :searchName")
+    expect(sql).toContain('normalizedPhone')
+    expect(sql).toContain('REPLACE(')
+    expect(params.searchName).toBe('%622 60 39 56%')
+    expect(params.phoneDigits).toBe('%622603956%')
+  })
+
+  it('4b. getAllStudents without filters still scopes schoolYear (strict per-year)', async () => {
     const qb = createMockQb([], 0)
     mockStudentRepo.createQueryBuilder.mockReturnValue(qb)
 
     const result = await service.getAllStudents({ page: 1, pageSize: 20, filters: {} })
     expect(qb.where).not.toHaveBeenCalled()
-    expect(qb.andWhere).not.toHaveBeenCalled()
+    // Strict : toujours un filtre année même sans filtres (défaut courante)
+    expect(qb.andWhere).toHaveBeenCalledWith(
+      "student.schoolYear IN (:...sys)",
+      expect.objectContaining({ sys: expect.any(Array) })
+    )
     expect(qb.skip).toHaveBeenCalledWith(0)
     expect(qb.take).toHaveBeenCalledWith(20)
     expect(result.total).toBe(0)
@@ -342,7 +367,7 @@ describe('StudentService', () => {
     expect(r2.success).toBe(true)
   })
 
-  it('7b. searchStudents with term returns mapped details', async () => {
+  it('7b. searchStudents with term returns mapped details (scoped year + parenthesized OR)', async () => {
     const students = [
       { id: 1, firstname: 'Ali', lastname: 'Ben', photo: null, documents: [], grade: { id: 1, name: '6eme', code: '6E' } },
     ] as any
@@ -353,8 +378,13 @@ describe('StudentService', () => {
     const result = await service.searchStudents('Ali')
     expect(result.success).toBe(true)
     expect((result.data as any).length).toBe(1)
-    expect(qb.where).toHaveBeenCalled()
-    expect(qb.orWhere).toHaveBeenCalled()
+    // Strict : WHERE année + AND (OR noms parenthésé) — jamais de orWhere fuyant hors année
+    expect(qb.where).toHaveBeenCalledWith(
+      "student.schoolYear IN (:...sys)",
+      expect.objectContaining({ sys: expect.any(Array) })
+    )
+    expect(qb.andWhere).toHaveBeenCalled()
+    expect(qb.orWhere).not.toHaveBeenCalled()
   })
 
   // -------------------------------------------------------------------------

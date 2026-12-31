@@ -13,6 +13,58 @@ import { CentralizedPdfService } from './backend/services/centralizedPdfService'
 import { protectedHandle, rolesForChannel } from './backend/security';
 export { PROFESSOR_WRITE_EXACT, COMPTABLE_ALLOW, COMPTABLE_AUTH_ALLOW, rolesForChannel } from './backend/security';
 import type { AuditAction } from './backend/entities/audit-log';
+import { toIpcSafe } from './backend/services/yearService';
+
+/**
+ * Garantie IPC année ("An object could not be cloned") :
+ * - payload entrant normalisé vers primitives pures (id number, confirmYear
+ *   string, counts Record<string,number> fini, onScholarships/confirmAnnuaire/
+ *   backupId primitifs) — AUCUNE normalisation ne construit de Map/Set/classe ;
+ * - retour sortant assaini via toIpcSafe (structured-cloneable garanti).
+ * Appliqué aux canaux yearRepartition:preview-delete / :delete et voisins
+ * (getAll/getCurrent/setCurrent/close/reopen/clone/clone-preview + alias year:*).
+ */
+function sanitizeYearIpcResult<T>(v: T): T {
+  try {
+    return toIpcSafe(v);
+  } catch {
+    return { success: false, data: null, error: "IPC_SERIALIZE", message: "Résultat non sérialisable" } as unknown as T;
+  }
+}
+
+function normalizeYearDeletePayload(raw: unknown): number | Record<string, unknown> {
+  if (raw == null || typeof raw !== "object") {
+    const n = Number(raw);
+    return Number.isFinite(n) ? n : raw as unknown as number;
+  }
+  const src = raw as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  const id = Number((src as any)?.id ?? (src as any)?.yearId);
+  if (Number.isFinite(id)) out.id = id;
+  else if (typeof (src as any)?.id !== "undefined" || typeof (src as any)?.yearId !== "undefined") out.id = NaN;
+  if (typeof (src as any)?.confirmYear === "string") out.confirmYear = String((src as any).confirmYear).slice(0, 64);
+  if ((src as any)?.counts != null && typeof (src as any).counts === "object" && !Array.isArray((src as any).counts)) {
+    const counts: Record<string, number> = {};
+    for (const [k, v] of Object.entries((src as any).counts as Record<string, unknown>)) {
+      if (typeof k !== "string" || k.length > 64) continue;
+      if (typeof v === "function" || typeof v === "symbol" || typeof v === "bigint") continue;
+      const n = Number(v);
+      if (Number.isFinite(n) && n >= 0) counts[k.slice(0, 64)] = n;
+    }
+    out.counts = counts;
+  }
+  if ((src as any)?.onScholarships === "cascade") out.onScholarships = "cascade";
+  if ((src as any)?.confirmAnnuaire === true) out.confirmAnnuaire = true;
+  if (typeof (src as any)?.backupId === "string" && String((src as any).backupId).trim() !== "") {
+    out.backupId = String((src as any).backupId).slice(0, 128);
+  }
+  return out;
+}
+
+function normalizeYearIdPayload(raw: unknown): number {
+  if (raw == null || typeof raw !== "object") return Number(raw);
+  return Number((raw as any)?.id ?? (raw as any)?.yearId ?? raw);
+}
 
 
 
@@ -54,6 +106,8 @@ const AUDIT_CHANNEL_ACTION: Record<string, AuditAction> = {
   "professor:delete": "delete",
   "professor:payment:create": "create",
   "professor:payment:update": "update",
+  "professor:payment:cancel": "delete",
+  "professor:payment:restore": "update",
   "grade:new": "create",
   "grade:update": "update",
   "grade:delete": "delete",
@@ -68,7 +122,11 @@ const AUDIT_CHANNEL_ACTION: Record<string, AuditAction> = {
   "course:update": "update",
   "course:delete": "delete",
   "payment:create": "create",
+  "payment:update": "update",
+  "payment:cancel": "delete",
+  "payment:restore": "update",
   "payment:saveConfig": "update",
+  "payment:copyConfigWithoutPrices": "update",
   "payment:saveCustomConfig": "update",
   "payment:deleteCustomConfig": "delete",
   "absence:add": "create",
@@ -85,6 +143,7 @@ const AUDIT_CHANNEL_ACTION: Record<string, AuditAction> = {
   "yearRepartition:create": "create",
   "yearRepartition:update": "update",
   "yearRepartition:delete": "delete",
+  "yearRepartition:preview-delete": "system",
   "yearRepartition:setCurrent": "update",
   "yearRepartition:close": "status_change",
   "yearRepartition:reopen": "status_change",
@@ -92,6 +151,8 @@ const AUDIT_CHANNEL_ACTION: Record<string, AuditAction> = {
   "yearRepartition:ensure": "system",
   "student:reEnroll": "update",
   "student:reEnrollBatch": "update",
+  "professor:reEnroll": "update",
+  "professor:reEnrollBatch": "update",
   "schedule:create": "create",
   "schedule:delete": "delete",
   "schedule-config:save": "create",
@@ -199,6 +260,34 @@ const pickField = (source: any, key: string): string => {
   const value = source[key];
   return value === undefined || value === null || value === "" ? "" : String(value);
 };
+
+/**
+ * Clé d'idempotence tolérante aux alias (anti faux-VALIDATION).
+ * Accepte `idempotencyKey` (canonique), `key`, `idempotency_key`,
+ * ainsi que les variantes enveloppées `payload.patch.*`.
+ * Le frontend canonique envoie toujours `{ id, motif?, idempotencyKey: uuidv4() }`.
+ */
+export function pickIdempotencyKey(payload: unknown): string | undefined {
+  if (payload == null || typeof payload !== "object") return undefined;
+  const p: any = payload;
+  const patch: any = p?.patch && typeof p.patch === "object" ? p.patch : undefined;
+  const candidates = [
+    p?.idempotencyKey, p?.key, p?.idempotency_key,
+    patch?.idempotencyKey, patch?.key, patch?.idempotency_key,
+  ];
+  for (const c of candidates) {
+    if (typeof c === "string" && c.trim() !== "") return c;
+  }
+  return undefined;
+}
+
+/** Motif tolérant (`motif` | `reason`, racine ou `patch`). */
+export function pickMotif(payload: unknown): string {
+  if (payload == null || typeof payload !== "object") return "";
+  const p: any = payload;
+  const patch: any = p?.patch && typeof p.patch === "object" ? p.patch : undefined;
+  return String(p?.motif ?? p?.reason ?? patch?.motif ?? patch?.reason ?? "");
+}
 
 const auditFor = (channel: string, entity: string, override?: {
   summarize?: (args: any[], result: any) => AuditSummary;
@@ -490,7 +579,9 @@ export function registerIpcHandlers() {
     audit: auditFor("backup:create", "Backup")
   }, async () => {
     try {
-      return await global.localBackupService.createBackup('manual');
+      // Garantie IPC "could not be cloned" : retour assaini en JSON pur
+      // (même filet que yearRepartition:preview-delete / :delete).
+      return sanitizeYearIpcResult(await global.localBackupService.createBackup('manual'));
     } catch (error) {
       return handleError(error, "backup:create");
     }
@@ -502,7 +593,7 @@ export function registerIpcHandlers() {
     })
   }, async () => {
     try {
-      return await global.localBackupService.listBackups();
+      return sanitizeYearIpcResult(await global.localBackupService.listBackups());
     } catch (error) {
       return handleError(error, "backup:list");
     }
@@ -512,14 +603,14 @@ export function registerIpcHandlers() {
     audit: auditFor("backup:restore", "Backup")
   }, async (_, basename: string, confirmed: boolean, options?: { acknowledgeMissingUploads?: boolean; acknowledgeDowngrade?: boolean }) => {
     try {
-      return await global.localBackupService.restoreBackup(basename, confirmed, options);
+      return sanitizeYearIpcResult(await global.localBackupService.restoreBackup(basename, confirmed, options));
     } catch (error) {
       return handleError(error, "backup:restore");
     }
   });
   const previewImportHandler = async () => {
     try {
-      return await global.localBackupService.previewImport();
+      return sanitizeYearIpcResult(await global.localBackupService.previewImport());
     } catch (error) {
       return handleError(error, "backup:import");
     }
@@ -549,7 +640,7 @@ export function registerIpcHandlers() {
     audit: auditFor("backup:confirmImport", "Backup")
   }, async (_, stagingPath: string, confirmed: boolean, options?: { acknowledgeMissingUploads?: boolean; acknowledgeDowngrade?: boolean }) => {
     try {
-      return await global.localBackupService.confirmImport(stagingPath, confirmed, options);
+      return sanitizeYearIpcResult(await global.localBackupService.confirmImport(stagingPath, confirmed, options));
     } catch (error) {
       return handleError(error, "backup:confirmImport");
     }
@@ -559,7 +650,7 @@ export function registerIpcHandlers() {
     audit: auditFor("backup:delete", "Backup")
   }, async (_, basename: string) => {
     try {
-      return await global.localBackupService.deleteBackup(basename);
+      return sanitizeYearIpcResult(await global.localBackupService.deleteBackup(basename));
     } catch (error) {
       return handleError(error, "backup:delete");
     }
@@ -574,7 +665,7 @@ export function registerIpcHandlers() {
     })
   }, async (_, basename: string) => {
     try {
-      return await global.localBackupService.revealBackup(basename);
+      return sanitizeYearIpcResult(await global.localBackupService.revealBackup(basename));
     } catch (error) {
       return handleError(error, "backup:reveal");
     }
@@ -584,7 +675,7 @@ export function registerIpcHandlers() {
     audit: auditFor("backup:exportTo", "Backup")
   }, async (_, basename: string) => {
     try {
-      return await global.localBackupService.exportBackup(basename);
+      return sanitizeYearIpcResult(await global.localBackupService.exportBackup(basename));
     } catch (error) {
       return handleError(error, "backup:exportTo");
     }
@@ -669,7 +760,7 @@ export function registerIpcHandlers() {
   ipcMain.handle("course:all", async () => global.courseService.getAllCourse());
   ipcMain.handle("course:getByGrade", async (_, gradeId: number) => global.courseService.getCoursesByGrade(gradeId));
 
-  // --- Étudiants ---
+  // --- Étudiants — TOUJOURS scopés par année (défaut courante, compat + warn) ---
   ipcMain.handle("student:all", async (_, options?: {
     page?: number;
     pageSize?: number;
@@ -678,15 +769,29 @@ export function registerIpcHandlers() {
       grade?: string;
       schoolYear?: string;
     };
+    light?: boolean;
   }) => {
     try {
+      // Résout l'année courante si absente/invalide et la transmet au service
+      // (le service re-résout de toute façon via resolveTargetSchoolYear — double garde IPC + service).
+      const { resolveTargetSchoolYear } = await import("./backend/lib/yearGuard");
+      const { normalizeSchoolYear } = await import("./backend/lib/schoolYear");
+      const rawFY = (options as any)?.filters?.schoolYear;
+      let effSY: string;
+      if (rawFY == null || String(rawFY).trim() === "" || !normalizeSchoolYear(rawFY)) {
+        if (rawFY != null && String(rawFY).trim() !== "") console.warn(`[ipc student:all] schoolYear invalide "${String(rawFY).slice(0, 32)}" → année courante`);
+        effSY = await resolveTargetSchoolYear(undefined);
+      } else {
+        effSY = await resolveTargetSchoolYear(rawFY);
+      }
       const defaultOptions = {
         page: options?.page || 1,
         pageSize: options?.pageSize || 1000,
-        filters: options?.filters || {}
+        filters: { ...(options?.filters || {}), schoolYear: effSY },
+        light: options?.light === true
       };
 
-      const { students, total } = await global.studentService.getAllStudents(defaultOptions);
+      const { students, total } = await global.studentService.getAllStudents(defaultOptions as any);
 
       // P0 FIX: always return consistent envelope {success, data:{students,total}, error, message}
       // Frontend callers are made tolerant to both array and object shapes for backward compat.
@@ -722,8 +827,18 @@ export function registerIpcHandlers() {
     roles: rolesForChannel("delete-student"),
     audit: auditFor("delete-student", "Student")
   }, async (_, studentId: number) => global.studentService.deleteStudent(studentId));
-  ipcMain.handle("student:getByGrade", async (_, gradeId: number) => global.studentService.getStudentsByGrade(gradeId));
-  ipcMain.handle("student:search", async (_, query: string) => global.studentService.searchStudents(query));
+  // getByGrade/search scopés année : payload objet { gradeId|query, schoolYear? } accepté,
+  // formes historiques (number / string nue) conservées → service défaut année courante.
+  ipcMain.handle("student:getByGrade", async (_, payload: number | { gradeId?: number; id?: number; schoolYear?: string }) => {
+    const gradeId = typeof payload === "number" ? payload : Number((payload as any)?.gradeId ?? (payload as any)?.id ?? payload);
+    const schoolYear = typeof payload === "object" ? (payload as any)?.schoolYear : undefined;
+    return global.studentService.getStudentsByGrade(gradeId, schoolYear);
+  });
+  ipcMain.handle("student:search", async (_, payload: string | { query?: string; q?: string; schoolYear?: string }) => {
+    const query = typeof payload === "string" ? payload : String((payload as any)?.query ?? (payload as any)?.q ?? "");
+    const schoolYear = typeof payload === "object" ? (payload as any)?.schoolYear : undefined;
+    return global.studentService.searchStudents(query, schoolYear);
+  });
 
   // --- Foyers / Parents (Option B Table Parent, phase Expand) ---
   // Contrat consommé par le frontend (`src/types/student.ts` → IParentSuggestion) :
@@ -774,7 +889,8 @@ export function registerIpcHandlers() {
     ));
 
   // --- Professeurs ---
-  ipcMain.handle("professor:all", async () => global.professorService.getAllProfessors());
+  // Annuaire GLOBAL par défaut ; avec { schoolYear } → seuls les réaffectés de l'année.
+  ipcMain.handle("professor:all", async (_e, params: string | { schoolYear?: string } | undefined) => global.professorService.getAllProfessors(typeof params === 'string' ? params : params?.schoolYear));
   protectedHandle("professor:create", {
     roles: rolesForChannel("professor:create"),
     audit: auditFor("professor:create", "Professor")
@@ -789,10 +905,45 @@ export function registerIpcHandlers() {
   }, async (_, professorId: number) => global.professorService.deleteProfessor(professorId));
   ipcMain.handle("professor:getById", async (_, professorId: number) => global.professorService.getProfessorById(professorId));
   ipcMain.handle("professor:search", async (_, query: string) => global.professorService.searchProfessors(query));
-  ipcMain.handle("professor:count", async () => global.professorService.getTotalProfessors());
-  ipcMain.handle("professor:getByCourseAndGrade", async (_, { courseId, gradeId }: { courseId: number, gradeId: number }) => 
-    global.professorService.getProfessorByCourseAndGrade(courseId, gradeId)
+  ipcMain.handle("professor:count", async (_, params?: string | { schoolYear?: string }) => global.professorService.getTotalProfessors(typeof params === "string" ? params : (params as any)?.schoolYear ?? params));
+  ipcMain.handle("professor:getByCourseAndGrade", async (_, payload: { courseId: number, gradeId: number, schoolYear?: string }) =>
+    global.professorService.getProfessorByCourseAndGrade(Number((payload as any)?.courseId), Number((payload as any)?.gradeId), (payload as any)?.schoolYear)
   );
+  // Réinscription profs manuelle (jamais auto) : clone l'affectation N-1 vers
+  // l'année cible explicite, idempotent (`already:true`), YEAR_CLOSED si close.
+  protectedHandle("professor:reEnroll", {
+    roles: rolesForChannel("professor:reEnroll"),
+    requireYearWrite: (args) => (args[0] as any)?.schoolYear ?? (args[0] as any)?.targetSchoolYear,
+    audit: auditFor("professor:reEnroll", "Professor", {
+      summarize: (args, result) => ({
+        targetId: (args[0] as any)?.professorId ?? (args[0] as any)?.id ?? null,
+        summary: `Réinscription du professeur en ${(args[0] as any)?.schoolYear ?? (args[0] as any)?.targetSchoolYear ?? ""}`.trim()
+      })
+    })
+  }, async (_, payload) => global.professorService.reEnrollProfessor(
+    Number((payload as any)?.professorId ?? (payload as any)?.id ?? payload),
+    {
+      schoolYear: String((payload as any)?.schoolYear ?? (payload as any)?.targetSchoolYear ?? ""),
+      targetSchoolYear: (payload as any)?.targetSchoolYear != null ? String((payload as any).targetSchoolYear) : undefined,
+      classId: (payload as any)?.classId,
+      courseId: (payload as any)?.courseId,
+      gradeIds: (payload as any)?.gradeIds,
+    }));
+  protectedHandle("professor:reEnrollBatch", {
+    roles: rolesForChannel("professor:reEnrollBatch"),
+    requireYearWrite: (args) => (args[0] as any)?.schoolYear ?? (args[0] as any)?.targetSchoolYear,
+    audit: auditFor("professor:reEnrollBatch", "Professor", {
+      summarize: (args) => ({
+        targetId: null,
+        summary: `Réinscriptions profs en lot (${Array.isArray((args[0] as any)?.professorIds) ? (args[0] as any).professorIds.length : 0}) en ${(args[0] as any)?.schoolYear ?? (args[0] as any)?.targetSchoolYear ?? ""}`.trim()
+      })
+    })
+  }, async (_, payload) => global.professorService.batchReEnrollProfessors(
+    (((payload as any)?.professorIds ?? (payload as any)?.studentIds ?? []) as number[]).map(Number),
+    {
+      schoolYear: String((payload as any)?.schoolYear ?? (payload as any)?.targetSchoolYear ?? ""),
+      targetSchoolYear: (payload as any)?.targetSchoolYear != null ? String((payload as any).targetSchoolYear) : undefined,
+    }));
 
   // --- Fichiers ---
 
@@ -999,9 +1150,14 @@ export function registerIpcHandlers() {
   ipcMain.handle("file:showInFolder", async (_, filePath: string) => shell.showItemInFolder(path.normalize(filePath)));
 
   // --- Paiements ---
-  ipcMain.handle("payment:getConfigs", async () => global.paymentService.getConfigs());
+  // Scope année : getConfigs(schoolYear?) — string nue ou objet { schoolYear }.
+  ipcMain.handle("payment:getConfigs", async (_, payload?: string | { schoolYear?: string; school_year?: string }) => {
+    const sy = typeof payload === "string" ? payload : (payload as any)?.schoolYear ?? (payload as any)?.school_year;
+    return global.paymentService.getConfigs(sy);
+  });
   protectedHandle("payment:saveConfig", {
     roles: rolesForChannel("payment:saveConfig"),
+    requireYearWrite: (args) => (args[0] as any)?.schoolYear ?? (args[0] as any)?.school_year,
     requireAccountingUnlock: { fresh: true },
     audit: auditFor("payment:saveConfig", "Payment", {
       summarize: (args, result) => ({
@@ -1011,10 +1167,38 @@ export function registerIpcHandlers() {
     })
   }, async (_, configData) => global.paymentService.saveConfig(configData));
 
+  // Copie intra-classe INTÉGRALE par défaut (prix inclus + custom).
+  // Canal historique 'payment:copyConfigWithoutPrices' conservé (rétro-compat) :
+  // resetPrices=true opt-in restaure l'ancien mode sans prix.
+  // Payload : { sourceClassId, targetClassIds, overwrite?, resetPrices?,
+  //   copyTranches?, copyFeeItems?, copyCustom?, schoolYear? }.
+  // Jamais de copie payments/scholarships (service : aucune écriture sur ces tables).
+  // Rôles admin/comptable via préfixe "payment:" (COMPTABLE_ALLOW), unlock frais + audit.
+  // Jamais de copie payments/scholarships (service : aucune écriture sur ces tables).
+  // Garde année (must-fix vétéran) : requireYearWrite sur schoolYear cible explicite,
+  // sinon année courante — le service re-résout via resolveTargetSchoolYear(payload.schoolYear)
+  // + contrôle yearGuard interne (fail-closed si année clôturée).
+  protectedHandle("payment:copyConfigWithoutPrices", {
+    roles: rolesForChannel("payment:copyConfigWithoutPrices"),
+    requireYearWrite: (args) => (args[0] as any)?.schoolYear ?? (args[0] as any)?.school_year,
+    requireAccountingUnlock: { fresh: true },
+    audit: auditFor("payment:copyConfigWithoutPrices", "Payment", {
+      summarize: (args, result) => ({
+        targetId: null,
+        summary: `Copie config ${((args[0] as any)?.resetPrices === true) ? "sans prix" : "intégrale"} ${String((args[0] as any)?.sourceClassId ?? "?")} → ${((args[0] as any)?.targetClassIds ?? [])?.join?.(", ") || "?"}`
+      })
+    })
+  }, async (_, payload) => global.paymentService.copyConfigWithoutPrices(payload ?? {}));
+
   // --- Configurations Personnalisées des Paiements ---
-  ipcMain.handle("payment:getCustomConfigs", async () => global.paymentService.getCustomConfigs());
+  // Scope année : string nue ou objet { schoolYear } propagé au service.
+  ipcMain.handle("payment:getCustomConfigs", async (_, payload?: string | { schoolYear?: string; school_year?: string }) => {
+    const sy = typeof payload === "string" ? payload : (payload as any)?.schoolYear ?? (payload as any)?.school_year;
+    return global.paymentService.getCustomConfigs(sy);
+  });
   protectedHandle("payment:saveCustomConfig", {
     roles: rolesForChannel("payment:saveCustomConfig"),
+    requireYearWrite: (args) => (args[0] as any)?.schoolYear ?? (args[0] as any)?.school_year,
     requireAccountingUnlock: { fresh: true },
     audit: auditFor("payment:saveCustomConfig", "Payment", {
       summarize: (args, result) => ({
@@ -1025,6 +1209,7 @@ export function registerIpcHandlers() {
   }, async (_, configData) => global.paymentService.saveCustomConfig(configData));
   protectedHandle("payment:deleteCustomConfig", {
     roles: rolesForChannel("payment:deleteCustomConfig"),
+    requireYearWrite: (args) => (args[0] as any)?.schoolYear ?? (args[0] as any)?.school_year,
     requireAccountingUnlock: { fresh: true },
     audit: auditFor("payment:deleteCustomConfig", "Payment", {
       summarize: (args, result) => ({
@@ -1048,6 +1233,19 @@ export function registerIpcHandlers() {
     const schoolYear = typeof payload === "object" ? (payload as any)?.schoolYear : undefined;
     return global.paymentService.getPaymentsByStudent(studentId, schoolYear);
   });
+  protectedHandle("payment:getFeeStatusesBatch", {
+    roles: rolesForChannel("payment:getFeeStatusesBatch"),
+    audit: auditFor("payment:getFeeStatusesBatch", "Payment", {
+      summarize: (args) => ({
+        targetId: null,
+        summary: "Consultation groupée des statuts de frais (réinscription)"
+      })
+    })
+  }, async (_, payload: { studentIds?: number[]; schoolYear?: string }) => {
+    const ids = Array.isArray(payload?.studentIds) ? payload.studentIds : [];
+    const schoolYear = typeof payload?.schoolYear === "string" ? payload.schoolYear : undefined;
+    return global.paymentService.getFeeStatusesBatch(ids, schoolYear);
+  });
   protectedHandle("payment:getByDate", {
     roles: rolesForChannel("payment:getByDate"),
     audit: auditFor("payment:getByDate", "Payment", {
@@ -1056,7 +1254,12 @@ export function registerIpcHandlers() {
         summary: "Consultation des paiements par date"
       })
     })
-  }, async (_, date) => global.paymentService.getPaymentsByDate(date));
+  // getByDate scopé année : payload { date, schoolYear? } accepté, string nue conservée → courante.
+  }, async (_, payload: string | { date?: string; day?: string; schoolYear?: string }) => {
+    const date = typeof payload === "string" ? payload : String((payload as any)?.date ?? (payload as any)?.day ?? "");
+    const schoolYear = typeof payload === "object" ? (payload as any)?.schoolYear : undefined;
+    return global.paymentService.getPaymentsByDate(date, schoolYear);
+  });
   // Mensualités — mêmes rôles que les autres lectures paiement (payment:getByStudent,
   // payment:getByDate : ["admin","comptable"] via préfixe "payment:" de COMPTABLE_ALLOW).
   // Lecture seule : pas de requireYearWrite ni requireAccountingUnlock.
@@ -1083,6 +1286,59 @@ export function registerIpcHandlers() {
       })
     })
   }, async (_, paymentData) => global.paymentService.addPayment(paymentData));
+  // UPDATE comptable élève (annulation comptable partielle, jamais DELETE SQL).
+  // Rôles via préfixe payment: existant (admin, comptable). Guards année + unlock frais + audit.
+  // Idempotence par cycle : le frontend fournit payload.idempotencyKey (UUID frais) —
+  // alias tolérés `key` / `idempotency_key`, racine ou payload.patch (pickIdempotencyKey,
+  // anti faux-VALIDATION) — transmis tel quel dans le patch (clé UUID fraîche
+  // obligatoire côté service, VALIDATION sinon, plus de fallback déterministe).
+  protectedHandle("payment:update", {
+    roles: rolesForChannel("payment:update"),
+    requireYearWrite: true,
+    requireAccountingUnlock: { fresh: true },
+    audit: auditFor("payment:update", "Payment", {
+      summarize: (args, result) => ({
+        targetId: result?.data?.id ?? Number((args[0] as any)?.id ?? args[0]) ?? null,
+        summary: "Mise à jour du paiement"
+      })
+    })
+  }, async (_, payload) => global.paymentService.updatePayment(
+    Number((payload as any)?.id ?? payload),
+    { ...(((payload as any)?.patch ?? payload) as any), idempotencyKey: pickIdempotencyKey(payload) } as any
+  ));
+  // CANCEL comptable élève : soft-delete + contre-écriture OUT, même transaction.
+  // Idempotence par cycle : payload.idempotencyKey (UUID frais obligatoire, sinon VALIDATION).
+  // Alias `key` / `idempotency_key` tolérés (pickIdempotencyKey). Motif `motif` | `reason`.
+  // Chaque cycle cancel→restore→re-cancel utilise une clé fraîche → contre-écriture à chaque fois.
+  protectedHandle("payment:cancel", {
+    roles: rolesForChannel("payment:cancel"),
+    requireYearWrite: true,
+    requireAccountingUnlock: { fresh: true },
+    audit: auditFor("payment:cancel", "Payment", {
+      summarize: (args, result) => ({
+        targetId: result?.data?.id ?? Number((args[0] as any)?.id ?? args[0]) ?? null,
+        summary: `Annulation du paiement${(args[0] as any)?.motif ? ` (${String((args[0] as any).motif).slice(0, 80)})` : ""}`
+      })
+    })
+  }, async (_, payload) => global.paymentService.cancelPayment(
+    Number((payload as any)?.id ?? payload),
+    pickMotif(payload),
+    pickIdempotencyKey(payload)
+  ));
+  // RESTORE : lève le soft-delete + contre-écriture IN (clé par cycle, UUID obligatoire).
+  // Frontend : strictInvoke('payment:restore', { id, idempotencyKey: uuidv4() }) frais
+  // par cycle (motif? optionnel ignoré côté service). Alias tolérés via pickIdempotencyKey.
+  protectedHandle("payment:restore", {
+    roles: rolesForChannel("payment:restore"),
+    requireYearWrite: true,
+    requireAccountingUnlock: { fresh: true },
+    audit: auditFor("payment:restore", "Payment", {
+      summarize: (args, result) => ({
+        targetId: result?.data?.id ?? Number((args[0] as any)?.id ?? args[0]) ?? null,
+        summary: "Restauration du paiement annulé"
+      })
+    })
+  }, async (_, payload) => global.paymentService.restorePayment(Number((payload as any)?.id ?? payload), pickMotif(payload), pickIdempotencyKey(payload)));
   // --- Façades fusion paie (deprecated: canaux historiques conservés sans casser l'existant) ---
   // professor:payment:* et professor:payments:* délèguent désormais à accountingService
   // (source unique : teacherPay / professorPaymentsList / Stats / Update).
@@ -1122,6 +1378,39 @@ export function registerIpcHandlers() {
       })
     })
   }, async (_, paymentData) => acct().professorPaymentUpdate(Number((paymentData as any)?.id), (paymentData as any) ?? {}));
+  // Annulation comptable paie prof : soft-delete + contre-écriture IN, même transaction.
+  // Idempotence par cycle (must-fix vétéran) : payload.idempotencyKey (UUID frais obligatoire).
+  // Alias `key` / `idempotency_key` tolérés (pickIdempotencyKey). Motif `motif` | `reason`.
+  // RBAC ["admin","comptable"] uniquement (professor retiré, cf. security.ts).
+  protectedHandle("professor:payment:cancel", {
+    roles: rolesForChannel("professor:payment:cancel"),
+    requireYearWrite: true,
+    requireAccountingUnlock: { fresh: true },
+    audit: auditFor("professor:payment:cancel", "ProfessorPayment", {
+      summarize: (args, result) => ({
+        targetId: result?.data?.id ?? Number((args[0] as any)?.id ?? args[0]) ?? null,
+        summary: "Paiement professeur annulé (contre-écriture)"
+      })
+    })
+  }, async (_, payload) => acct().professorPaymentCancel(
+    Number((payload as any)?.id ?? payload),
+    pickMotif(payload),
+    pickIdempotencyKey(payload)
+  ));
+  // Restauration paie prof : lève le soft-delete + contre-écriture OUT (clé par cycle, UUID frais).
+  // Frontend : strictInvoke('professor:payment:restore', { id, idempotencyKey: uuidv4() }).
+  // Signature service (id, motif?, key?) — motif optionnel ignoré, alias tolérés.
+  protectedHandle("professor:payment:restore", {
+    roles: rolesForChannel("professor:payment:restore"),
+    requireYearWrite: true,
+    requireAccountingUnlock: { fresh: true },
+    audit: auditFor("professor:payment:restore", "ProfessorPayment", {
+      summarize: (args, result) => ({
+        targetId: result?.data?.id ?? Number((args[0] as any)?.id ?? args[0]) ?? null,
+        summary: "Paiement professeur restauré (contre-écriture)"
+      })
+    })
+  }, async (_, payload) => acct().professorPaymentRestore(Number((payload as any)?.id ?? payload), pickMotif(payload), pickIdempotencyKey(payload)));
   // Backfill admin : normalise les anciennes références non PAY-ENS-YYYY-XXXX.
   protectedHandle("professor:payments:backfill", {
     roles: ['admin']
@@ -1246,14 +1535,14 @@ export function registerIpcHandlers() {
     audit: auditFor("cash:day", "CashRegister", {
       summarize: (args) => ({ targetId: null, summary: `Consultation de la journée de caisse ${String(args[0] ?? "")}`.trim() })
     })
-  }, async (_, dateISO) => acct().cashDay(typeof dateISO === "string" ? dateISO : (dateISO as any)?.date ?? undefined));
+  }, async (_, dateISO) => acct().cashDay((dateISO as any) ?? undefined));
 
   protectedHandle("cash:movements", {
     roles: rolesForChannel("cash:movements"),
     audit: auditFor("cash:movements", "CashMovement", {
       summarize: () => ({ targetId: null, summary: "Consultation des mouvements de caisse" })
     })
-  }, async (_, dateISO) => acct().cashMovements(typeof dateISO === "string" ? dateISO : (dateISO as any)?.date ?? undefined));
+  }, async (_, dateISO) => acct().cashMovements((dateISO as any) ?? undefined));
 
   protectedHandle("cash:open", {
     roles: rolesForChannel("cash:open"),
@@ -1303,7 +1592,10 @@ export function registerIpcHandlers() {
     })
   }, async (_, params) => {
     const month = toMonthKey(params) ?? (typeof params === "string" ? params : undefined);
-    return acct().teacherHours(month ? { month } : (params ?? {}));
+    const schoolYear = (params as any)?.schoolYear ?? (params as any)?.school_year;
+    const base = month ? { month } : ((params != null && typeof params === "object" ? { ...(params as any) } : {}) as any);
+    if (schoolYear != null) (base as any).schoolYear = schoolYear;
+    return acct().teacherHours(base);
   });
 
   protectedHandle("teacher:validate", {
@@ -1314,7 +1606,8 @@ export function registerIpcHandlers() {
   }, async (_, payload) => {
     const id = Number((payload as any)?.id ?? payload);
     const month = toMonthKey(payload as any);
-    return acct().teacherValidate(id, month);
+    const schoolYear = (payload as any)?.schoolYear ?? (payload as any)?.school_year;
+    return acct().teacherValidate(id, month, schoolYear);
   });
 
   protectedHandle("teacher:pay", {
@@ -1405,13 +1698,24 @@ export function registerIpcHandlers() {
   });
 
   // --- Absences ---
-  ipcMain.handle("absence:allStudent", async () => global.absenceService.getAllAbsences("STUDENT"));
-  ipcMain.handle("absence:allProfessor", async () => global.absenceService.getAllAbsences("PROFESSOR"));
+  // STRICT par année (dérivé date→canon). Payload string (année) | { schoolYear } | absent (défaut + warn) ; invalide → VALIDATION.
+  ipcMain.handle("absence:allStudent", async (_, params?: string | { schoolYear?: string }) => global.absenceService.getAllAbsences("STUDENT", typeof params === "string" ? params : (params as any)?.schoolYear ?? (params as any)?.school_year));
+  ipcMain.handle("absence:allProfessor", async (_, params?: string | { schoolYear?: string }) => global.absenceService.getAllAbsences("PROFESSOR", typeof params === "string" ? params : (params as any)?.schoolYear ?? (params as any)?.school_year));
   protectedHandle("absence:add", {
     roles: rolesForChannel("absence:add"),
     audit: auditFor("absence:add", "Absence")
   }, async (_, absenceData) => global.absenceService.addAbsence(absenceData));
-  ipcMain.handle("absence:getTotalAbsencesGroupedByStudent", async (_, gradeId?: number) => global.absenceService.getTotalAbsencesGroupedByStudent(gradeId));
+  ipcMain.handle("absence:getTotalAbsencesGroupedByStudent", async (_, payload?: number | { gradeId?: number; schoolYear?: string }) => {
+    try {
+      const gradeId = typeof payload === "number" ? payload : ((payload as any)?.gradeId ?? undefined);
+      const schoolYear = typeof payload === "object" ? ((payload as any)?.schoolYear ?? (payload as any)?.school_year) : undefined;
+      return global.absenceService.getTotalAbsencesGroupedByStudent(gradeId, schoolYear);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      if (msg.startsWith("VALIDATION")) return { success: false, data: null, message: msg, error: "VALIDATION" };
+      return handleError(error, "absence:getTotalAbsencesGroupedByStudent");
+    }
+  });
   protectedHandle("absence:createBatch", {
     roles: rolesForChannel("absence:createBatch"),
     audit: auditFor("absence:createBatch", "Absence", {
@@ -1437,7 +1741,7 @@ export function registerIpcHandlers() {
     roles: rolesForChannel("homework:create"),
     audit: auditFor("homework:create", "Homework")
   }, async (_, data) => global.homeworkService.createHomework(data));
-  ipcMain.handle("homework:getByGrade", async (_, gradeId) => global.homeworkService.getHomeworkByGrade(gradeId));
+  ipcMain.handle("homework:getByGrade", async (_, payload: number | { gradeId?: number; id?: number; schoolYear?: string }) => global.homeworkService.getHomeworkByGrade(payload as any));
   protectedHandle("homework:delete", {
     roles: rolesForChannel("homework:delete"),
     audit: auditFor("homework:delete", "Homework")
@@ -1449,8 +1753,10 @@ export function registerIpcHandlers() {
   ipcMain.handle("homework:notify", async (_, data) => ({ success: true, message: "Notifications simulées envoyées." }));
 
   // --- Congés (Vacation) ---
+  // STRICT par année (dérivé startDate→canon). getByProfessor accepte id | { professorId, schoolYear }.
+  // create/updateStatus/delete propagent schoolYear (explicite doit matcher les dates, sinon VALIDATION).
   ipcMain.handle("vacation:getByStudent", async (_, studentId) => global.vacationService.getVacationsByStudent(studentId));
-  ipcMain.handle("vacation:getByProfessor", async (_, professorId) => global.vacationService.getVacationsByProfessor(professorId));
+  ipcMain.handle("vacation:getByProfessor", async (_, payload?: number | { professorId?: number; id?: number; schoolYear?: string }) => global.vacationService.getVacationsByProfessor(payload as any));
   protectedHandle("vacation:create", {
     roles: rolesForChannel("vacation:create"),
     audit: auditFor("vacation:create", "Vacation")
@@ -1458,15 +1764,15 @@ export function registerIpcHandlers() {
   protectedHandle("vacation:update", {
     roles: rolesForChannel("vacation:update"),
     audit: auditFor("vacation:update", "Vacation")
-  }, async (_, data) => data.id && data.status ? global.vacationService.updateVacationStatus(data.id, data.status, data.comment) : { success: false, error: "INVALID_DATA" });
+  }, async (_, data) => data.id && data.status ? global.vacationService.updateVacationStatus(data.id, data.status, data.comment, (data as any)?.schoolYear ?? (data as any)?.school_year) : { success: false, error: "INVALID_DATA" });
   protectedHandle("vacation:updateStatus", {
     roles: rolesForChannel("vacation:updateStatus"),
     audit: auditFor("vacation:updateStatus", "Vacation")
-  }, async (_, { id, status, comment }) => global.vacationService.updateVacationStatus(id, status, comment));
+  }, async (_, { id, status, comment, schoolYear }) => global.vacationService.updateVacationStatus(id, status, comment, schoolYear));
   protectedHandle("vacation:delete", {
     roles: rolesForChannel("vacation:delete"),
     audit: auditFor("vacation:delete", "Vacation")
-  }, async (_, id) => global.vacationService.deleteVacation(id));
+  }, async (_, payload: number | { id?: number; schoolYear?: string }) => global.vacationService.deleteVacation(Number((payload as any)?.id ?? payload), (payload as any)?.schoolYear));
 
   // --- Configuration ---
   ipcMain.handle("preference:get", async (_, key: string) => {
@@ -1547,8 +1853,8 @@ export function registerIpcHandlers() {
   // Verrou année scolaire : `schoolYear` explicite = année du login (défaut année courante serveur).
   ipcMain.handle("dashboard:stats", async (_e, params: string | { schoolYear?: string } | undefined) => global.dashboardService.getStats(typeof params === 'string' ? params : params?.schoolYear));
   ipcMain.handle("dashboard:paymentStats", async (_e, params: string | { schoolYear?: string } | undefined) => global.dashboardService.getPaymentStats(typeof params === 'string' ? params : params?.schoolYear));
-  ipcMain.handle("dashboard:professorPaymentStats", async () => global.dashboardService.getProfessorPaymentStats());
-  ipcMain.handle("dashboard:absenceStats", async () => global.dashboardService.getAbsenceStats());
+  ipcMain.handle("dashboard:professorPaymentStats", async (_e, params: string | { schoolYear?: string } | undefined) => global.dashboardService.getProfessorPaymentStats(typeof params === 'string' ? params : params?.schoolYear));
+  ipcMain.handle("dashboard:absenceStats", async (_e, params: string | { schoolYear?: string } | undefined) => global.dashboardService.getAbsenceStats(typeof params === 'string' ? params : params?.schoolYear));
 
   // --- Année Scolaire (lectures publiques pré-login — select "Année scolaire" du login) ---
   // Fix login UNAUTHENTICATED : getAll/getCurrent + alias year:list/getAll/getCurrent en
@@ -1565,7 +1871,7 @@ export function registerIpcHandlers() {
     }
   }, async () => {
     try {
-      return await global.yearRepartitionService.getAllYearRepartitions();
+      return sanitizeYearIpcResult(await global.yearRepartitionService.getAllYearRepartitions());
     } catch (error) {
       return handleError(error, "yearRepartition:getAll");
     }
@@ -1580,7 +1886,7 @@ export function registerIpcHandlers() {
     }
   }, async (_, level?: unknown) => {
     try {
-      return await global.yearRepartitionService.getCurrentYearRepartition(undefined, level);
+      return sanitizeYearIpcResult(await global.yearRepartitionService.getCurrentYearRepartition(undefined, level));
     } catch (error) {
       return handleError(error, "yearRepartition:getCurrent");
     }
@@ -1588,15 +1894,35 @@ export function registerIpcHandlers() {
   protectedHandle("yearRepartition:create", {
     roles: rolesForChannel("yearRepartition:create"),
     audit: auditFor("yearRepartition:create", "YearRepartition")
-  }, async (_, data) => global.yearRepartitionService.createYearRepartition(data));
+  }, async (_, data) => sanitizeYearIpcResult(await global.yearRepartitionService.createYearRepartition(data)));
   protectedHandle("yearRepartition:update", {
     roles: rolesForChannel("yearRepartition:update"),
     audit: auditFor("yearRepartition:update", "YearRepartition")
-  }, async (_, { id, data }) => global.yearRepartitionService.updateYearRepartition(id, data));
+  }, async (_, { id, data }) => sanitizeYearIpcResult(await global.yearRepartitionService.updateYearRepartition(id, data)));
   protectedHandle("yearRepartition:delete", {
     roles: rolesForChannel("yearRepartition:delete"),
     audit: auditFor("yearRepartition:delete", "YearRepartition")
-  }, async (_, id) => global.yearRepartitionService.deleteYearRepartition(id));
+  }, async (_, id) => sanitizeYearIpcResult(await global.yearRepartitionService.deleteYearRepartition(normalizeYearDeletePayload(id) as any)));
+  // Aperçu pré-suppression (lecture pure) : année, niveau, plage, compteurs
+  // configs + données, élèves Z/W/ambiguous, profs, gardes. La suppression
+  // exige ensuite confirmYear === année canonique (CONFIRMATION_REQUIRED).
+  protectedHandle("yearRepartition:preview-delete", {
+    roles: rolesForChannel("yearRepartition:preview-delete"),
+    audit: {
+      action: "system",
+      entity: "YearRepartition",
+      summarize: (args) => ({
+        targetId: Number((args[0] as any)?.id ?? args[0]) || null,
+        summary: "Aperçu de la suppression d'année (preview-delete)"
+      })
+    }
+  }, async (_, payload) => {
+    try {
+      return sanitizeYearIpcResult(await global.yearRepartitionService.previewDeleteYear(normalizeYearIdPayload(payload)));
+    } catch (error) {
+      return handleError(error, "yearRepartition:preview-delete");
+    }
+  });
   protectedHandle("yearRepartition:setCurrent", {
     roles: rolesForChannel("yearRepartition:setCurrent"),
     audit: auditFor("yearRepartition:setCurrent", "YearRepartition", {
@@ -1605,7 +1931,7 @@ export function registerIpcHandlers() {
         summary: `Année scolaire ${result?.data?.schoolYear ?? ""} définie comme courante`.trim()
       })
     })
-  }, async (_, id) => global.yearRepartitionService.setCurrentYearRepartition(Number((id as any)?.id ?? (id as any)?.yearId ?? id)));
+  }, async (_, id) => sanitizeYearIpcResult(await global.yearRepartitionService.setCurrentYearRepartition(normalizeYearIdPayload(id))));
   protectedHandle("yearRepartition:close", {
     roles: rolesForChannel("yearRepartition:close"),
     audit: {
@@ -1616,7 +1942,7 @@ export function registerIpcHandlers() {
         summary: `Clôture de l'année scolaire ${result?.data?.schoolYear ?? ""}`.trim()
       })
     }
-  }, async (_, id) => global.yearRepartitionService.closeYear(Number((id as any)?.id ?? id)));
+  }, async (_, id) => sanitizeYearIpcResult(await global.yearRepartitionService.closeYear(normalizeYearIdPayload(id))));
   protectedHandle("yearRepartition:reopen", {
     roles: rolesForChannel("yearRepartition:reopen"),
     audit: {
@@ -1627,7 +1953,7 @@ export function registerIpcHandlers() {
         summary: `Réouverture de l'année scolaire ${result?.data?.schoolYear ?? ""}`.trim()
       })
     }
-  }, async (_, id) => global.yearRepartitionService.reopenYear(Number((id as any)?.id ?? id)));
+  }, async (_, id) => sanitizeYearIpcResult(await global.yearRepartitionService.reopenYear(normalizeYearIdPayload(id))));
   protectedHandle("yearRepartition:clone", {
     roles: rolesForChannel("yearRepartition:clone"),
     audit: auditFor("yearRepartition:clone", "YearRepartition", {
@@ -1636,7 +1962,7 @@ export function registerIpcHandlers() {
         summary: `Clone configs-only vers ${(args[0] as any)?.newSchoolYear ?? result?.data?.schoolYear ?? ""}`.trim()
       })
     })
-  }, async (_, payload) => global.yearRepartitionService.cloneYearConfigs(payload ?? {}));
+  }, async (_, payload) => sanitizeYearIpcResult(await global.yearRepartitionService.cloneYearConfigs(sanitizeYearIpcResult(payload ?? {}) as any)));
   // Demande 1 — `yearRepartition:ensure` NEUTRALISÉ (deprecated, no-op).
   // Année 100% manuelle : ce canal ne crée JAMAIS d'année (compatibilité
   // conservée pour anciens renderers). Création via `yearRepartition:create`.
@@ -1652,7 +1978,7 @@ export function registerIpcHandlers() {
     }
   }, async () => {
     try {
-      return await global.yearRepartitionService.ensureSchoolYear(new Date());
+      return sanitizeYearIpcResult(await global.yearRepartitionService.ensureSchoolYear(new Date()));
     } catch (error) {
       return handleError(error, "yearRepartition:ensure");
     }
@@ -1676,7 +2002,7 @@ export function registerIpcHandlers() {
     }
   }, async () => {
     try {
-      return await global.yearRepartitionService.getAllYearRepartitions();
+      return sanitizeYearIpcResult(await global.yearRepartitionService.getAllYearRepartitions());
     } catch (error) {
       return handleError(error, "year:list");
     }
@@ -1691,7 +2017,7 @@ export function registerIpcHandlers() {
     }
   }, async () => {
     try {
-      return await global.yearRepartitionService.getAllYearRepartitions();
+      return sanitizeYearIpcResult(await global.yearRepartitionService.getAllYearRepartitions());
     } catch (error) {
       return handleError(error, "year:getAll");
     }
@@ -1706,7 +2032,7 @@ export function registerIpcHandlers() {
     }
   }, async (_, level?: unknown) => {
     try {
-      return await global.yearRepartitionService.getCurrentYearRepartition(undefined, level);
+      return sanitizeYearIpcResult(await global.yearRepartitionService.getCurrentYearRepartition(undefined, level));
     } catch (error) {
       return handleError(error, "year:getCurrent");
     }
@@ -1721,19 +2047,19 @@ export function registerIpcHandlers() {
         summary: `Bascule année vers ${(result?.data as any)?.schoolYear ?? (args[0] as any)?.yearId ?? args[0]} (alias year:switch)`
       })
     }
-  }, async (_, payload) => global.yearRepartitionService.setCurrentYearRepartition(Number((payload as any)?.yearId ?? payload)));
+  }, async (_, payload) => sanitizeYearIpcResult(await global.yearRepartitionService.setCurrentYearRepartition(Number((payload as any)?.yearId ?? payload))));
   protectedHandle("year:close", {
     roles: ["admin"],
     audit: { action: "status_change", entity: "YearRepartition", summarize: (args) => ({ targetId: Number((args[0] as any)?.id ?? args[0]) || null, summary: "Clôture année (alias year:close)" }) }
-  }, async (_, payload) => global.yearRepartitionService.closeYear(Number((payload as any)?.id ?? payload)));
+  }, async (_, payload) => sanitizeYearIpcResult(await global.yearRepartitionService.closeYear(Number((payload as any)?.id ?? payload))));
   protectedHandle("year:reopen", {
     roles: ["admin"],
     audit: { action: "status_change", entity: "YearRepartition", summarize: (args) => ({ targetId: Number((args[0] as any)?.id ?? args[0]) || null, summary: "Réouverture année (alias year:reopen)" }) }
-  }, async (_, payload) => global.yearRepartitionService.reopenYear(Number((payload as any)?.id ?? payload)));
+  }, async (_, payload) => sanitizeYearIpcResult(await global.yearRepartitionService.reopenYear(Number((payload as any)?.id ?? payload))));
   protectedHandle("year:clone", {
     roles: ["admin"],
     audit: { action: "create", entity: "YearRepartition", summarize: (args) => ({ targetId: null, summary: `Clone année vers ${(args[0] as any)?.newSchoolYear ?? ""} (alias year:clone)`.trim() }) }
-  }, async (_, payload) => global.yearRepartitionService.cloneYearConfigs(payload ?? {}));
+  }, async (_, payload) => sanitizeYearIpcResult(await global.yearRepartitionService.cloneYearConfigs(sanitizeYearIpcResult(payload ?? {}) as any)));
   // B2: year:clone-preview (dry-run, aucune écriture) — lecture authentifiée + audit.
   // Alias canonique yearRepartition:clone-preview ajouté (YearRepartitionView
   // l'essaie en premier) ; compat year:clone-preview / year:clonePreview conservée.
@@ -1744,7 +2070,7 @@ export function registerIpcHandlers() {
   });
   const yearClonePreviewHandler = (channel: string) => async (_: unknown, payload: unknown) => {
     try {
-      return await global.yearRepartitionService.clonePreview((payload as object) ?? {});
+      return sanitizeYearIpcResult(await global.yearRepartitionService.clonePreview(sanitizeYearIpcResult((payload as object) ?? {}) as any));
     } catch (error) {
       return handleError(error, channel);
     }
@@ -1902,9 +2228,20 @@ export function registerIpcHandlers() {
   });
 
   // Handler pour récupérer l'emploi du temps par date
-  ipcMain.handle('schedule:getByDate', async (event, { date }) => {
+  // STRICT par année : { date, schoolYear? } — schoolYear absent → courante + warn ; invalide → VALIDATION.
+  ipcMain.handle('schedule:getByDate', async (event, payload: string | { date?: string; schoolYear?: string }) => {
     try {
-      return await global.scheduleService.getScheduleByDate(date);
+      const date = typeof payload === "string" ? payload : (payload as any)?.date;
+      const schoolYear = typeof payload === "object" ? ((payload as any)?.schoolYear ?? (payload as any)?.school_year) : undefined;
+      if (schoolYear != null && String(schoolYear).trim() !== "") {
+        const { normalizeSchoolYear } = await import("./backend/lib/schoolYear");
+        if (!normalizeSchoolYear(schoolYear)) {
+          return { success: false, message: `Année scolaire invalide (attendu YYYY-YYYY)`, data: null, error: "VALIDATION" };
+        }
+      } else if (schoolYear === undefined) {
+        // défaut année courante + warn côté service (resolveTargetSchoolYear) — compat, jamais global.
+      }
+      return await global.scheduleService.getScheduleByDate(date, schoolYear);
     } catch (error) {
       console.error('Error in schedule:getByDate handler:', error);
       return {
@@ -1917,9 +2254,17 @@ export function registerIpcHandlers() {
   });
 
   // Handler pour récupérer tous les emplois du temps
-  ipcMain.handle('schedule:all', async () => {
+  // STRICT par année : string | { schoolYear } | absent (défaut + warn) ; invalide → VALIDATION.
+  ipcMain.handle('schedule:all', async (_, params?: string | { schoolYear?: string }) => {
     try {
-      return await global.scheduleService.getAllSchedules();
+      const raw = typeof params === "string" ? params : (params as any)?.schoolYear ?? (params as any)?.school_year;
+      if (raw != null && String(raw).trim() !== "") {
+        const { normalizeSchoolYear } = await import("./backend/lib/schoolYear");
+        if (!normalizeSchoolYear(raw)) {
+          return { success: false, message: `Année scolaire invalide (attendu YYYY-YYYY)`, data: null, error: "VALIDATION" };
+        }
+      }
+      return await global.scheduleService.getAllSchedules(raw ?? undefined);
     } catch (error) {
       console.error('Error in schedule:all handler:', error);
       return {
@@ -2006,9 +2351,10 @@ export function registerIpcHandlers() {
   });
 
   // Récupérer la configuration applicable (avec cascade, étanche par niveau)
-  ipcMain.handle('grade-config:get', async (_event, { schoolId, classId, subjectId, level, period }) => {
+  // STRICT année : { ..., schoolYear? } — absent → courante + warn ; invalide → VALIDATION. period ≠ année.
+  ipcMain.handle('grade-config:get', async (_event, { schoolId, classId, subjectId, level, period, schoolYear }) => {
     try {
-      return await global.configNoteService.getApplicableConfig({ schoolId, classId, subjectId, level, period });
+      return await global.configNoteService.getApplicableConfig({ schoolId, classId, subjectId, level, period, schoolYear });
     } catch (error) {
       return handleError(error, "grade-config:get");
     }
@@ -2051,35 +2397,36 @@ export function registerIpcHandlers() {
   });
 
   // Récupérer les notes d'un élève pour une matière
-  ipcMain.handle('gradeEntry:get', async (_event, { studentId, courseId, period }) => {
+  // STRICT année : { studentId, courseId, period, schoolYear? } — period ≠ année.
+  ipcMain.handle('gradeEntry:get', async (_event, { studentId, courseId, period, schoolYear }) => {
     try {
-      return await global.gradeEntryService.getGradeEntries({ studentId, courseId, period });
+      return await global.gradeEntryService.getGradeEntries({ studentId, courseId, period, schoolYear });
     } catch (error) {
       return handleError(error, "gradeEntry:get");
     }
   });
 
   // Calculer et mettre en cache la moyenne
-  ipcMain.handle('gradeEntry:calculate', async (_event, { studentId, courseId, classId, schoolId, period }) => {
+  ipcMain.handle('gradeEntry:calculate', async (_event, { studentId, courseId, classId, schoolId, period, schoolYear }) => {
     try {
-      return await global.gradeEntryService.calculateAndCacheGrade(studentId, courseId, classId, schoolId, period);
+      return await global.gradeEntryService.calculateAndCacheGrade(studentId, courseId, classId, schoolId, period, schoolYear);
     } catch (error) {
       return handleError(error, "gradeEntry:calculate");
     }
   });
 
   // Récupérer toutes les moyennes d'un élève
-  ipcMain.handle('gradeEntry:getStudentAverages', async (_event, { studentId, classId, schoolId, period }) => {
+  ipcMain.handle('gradeEntry:getStudentAverages', async (_event, { studentId, classId, schoolId, period, schoolYear }) => {
     try {
-      return await global.gradeEntryService.getStudentAverages(studentId, classId, schoolId, period);
+      return await global.gradeEntryService.getStudentAverages(studentId, classId, schoolId, period, schoolYear);
     } catch (error) {
       return handleError(error, "gradeEntry:getStudentAverages");
     }
   });
 
-    ipcMain.handle('gradeEntry:getClassRankings', async (_event, { classId, schoolId, period }) => {
+    ipcMain.handle('gradeEntry:getClassRankings', async (_event, { classId, schoolId, period, schoolYear }) => {
     try {
-      return await global.gradeEntryService.getClassRankings(classId, schoolId, period);
+      return await global.gradeEntryService.getClassRankings(classId, schoolId, period, schoolYear);
     } catch (error) {
       return handleError(error, "gradeEntry:getClassRankings");
     }
@@ -2099,6 +2446,9 @@ export function registerIpcHandlers() {
       const result = await global.gradeEntryService.getCentralizedRankings(filters);
 
       if (!result.success) {
+        if (typeof (result as any)?.error === "string" && (result as any).error.startsWith("VALIDATION")) {
+          return { ...result, error: "VALIDATION" };
+        }
         return result;
       }
 
@@ -2114,11 +2464,12 @@ export function registerIpcHandlers() {
       return result;
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : 'Erreur inconnue';
+      const isValidation = errorMessage.startsWith("VALIDATION");
       return {
         success: false,
         data: null,
-        message: `Erreur lors du calcul du classement centralisé: ${errorMessage}`,
-        error: errorMessage
+        message: isValidation ? errorMessage : `Erreur lors du calcul du classement centralisé: ${errorMessage}`,
+        error: isValidation ? "VALIDATION" : errorMessage
       };
     }
   });
@@ -2137,6 +2488,9 @@ export function registerIpcHandlers() {
       const result = await global.gradeEntryService.getAnnualRankings(filters);
 
       if (!result.success) {
+        if (typeof (result as any)?.error === "string" && (result as any).error.startsWith("VALIDATION")) {
+          return { ...result, error: "VALIDATION" };
+        }
         return result;
       }
 
@@ -2152,11 +2506,12 @@ export function registerIpcHandlers() {
       return result;
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : 'Erreur inconnue';
+      const isValidation = errorMessage.startsWith("VALIDATION");
       return {
         success: false,
         data: null,
-        message: `Erreur lors du calcul du classement annuel: ${errorMessage}`,
-        error: errorMessage
+        message: isValidation ? errorMessage : `Erreur lors du calcul du classement annuel: ${errorMessage}`,
+        error: isValidation ? "VALIDATION" : errorMessage
       };
     }
   });

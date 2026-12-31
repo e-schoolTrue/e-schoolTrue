@@ -56,6 +56,12 @@ export const AppItems: MenuItem[] = [
                 title: "Liste des Professeurs",
                 icon: "mdi:account-tie",
                 route: "/professor",
+            },
+            {
+                id: "submenu-2-3",
+                title: "Réinscriptions",
+                icon: "mdi:account-convert",
+                route: "/professor/re-enrollment",
             }
         ]
     },
@@ -144,6 +150,12 @@ export const AppItems: MenuItem[] = [
         title: "Gestion des Plannings",
         icon: "fluent-emoji:calendar",
         subItems: [
+            {
+                id: "submenu-4-0",
+                title: "Emploi du temps général",
+                icon: "fluent-emoji:calendar",
+                route: "/planning/general",
+            },
             {
                 id: "submenu-4-1",
                 title: "Planning Élèves",

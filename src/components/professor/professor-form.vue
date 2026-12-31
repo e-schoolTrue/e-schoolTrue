@@ -5,6 +5,7 @@ import type { FormRules } from 'element-plus';
 import type { IProfessorFile, IProfessorDetails } from '@/types/professor';
 import { CIVILITY, FAMILY_SITUATION, type CivilityType, type FamilySituationType, SCHOOL_TYPE, type SchoolType } from '@/types/shared';
 import type { ITeachingAssignment } from '@/types/shared';
+import PhotoEditorDialog from '@/components/common/PhotoEditorDialog.vue';
 
 type TeachingWithLegacy = ITeachingAssignment & { selectedClasses?: number[]; selectedCourse?: number; grades?: { id: number; name: string }[] };
 
@@ -14,6 +15,8 @@ const props = defineProps<{
   disabled?: boolean;
 }>();
 
+const photoEditorOpen = ref(false);
+const photoEditorSrc = ref('');
 const activeStep = ref(0);
 
 const predefineColors = ref([
@@ -232,103 +235,34 @@ const goToStep = async (index: number) => {
 
 // Gestion améliorée des fichiers
 const handlePhotoPreview = (file: File) => {
-  // Vérification du type de fichier
   const acceptedTypes = ['image/jpeg', 'image/png', 'image/jpg'];
   if (!acceptedTypes.includes(file.type)) {
     ElMessage.error('Seuls les formats JPG et PNG sont acceptés');
     return false;
   }
-
-  // Vérification de la taille (5MB)
   if (file.size > 5 * 1024 * 1024) {
     ElMessage.error('La photo ne doit pas dépasser 5MB');
     return false;
   }
-
-  // Créer un canvas pour compresser l'image
-  const compressImage = (file: File): Promise<string> => {
-    return new Promise((resolve, reject) => {
-      const img = new Image();
-      const canvas = document.createElement('canvas');
-      const ctx = canvas.getContext('2d');
-      const reader = new FileReader();
-      
-      reader.onload = (e) => {
-        if (!e.target?.result) {
-          reject(new Error("Échec de la lecture du fichier"));
-          return;
-        }
-
-        img.src = e.target.result as string;
-        img.onload = () => {
-          // Dimensions maximales pour la photo
-          const MAX_WIDTH = 500;
-          const MAX_HEIGHT = 500;
-          
-          let width = img.width;
-          let height = img.height;
-          
-          // Calculer les nouvelles dimensions en gardant le ratio
-          if (width > height) {
-            if (width > MAX_WIDTH) {
-              height = Math.round(height * (MAX_WIDTH / width));
-              width = MAX_WIDTH;
-            }
-          } else {
-            if (height > MAX_HEIGHT) {
-              width = Math.round(width * (MAX_HEIGHT / height));
-              height = MAX_HEIGHT;
-            }
-          }
-          
-          canvas.width = width;
-          canvas.height = height;
-          
-          // Dessiner l'image redimensionnée avec un fond blanc
-          if (ctx) {
-            ctx.fillStyle = '#FFFFFF';
-            ctx.fillRect(0, 0, width, height);
-            ctx.drawImage(img, 0, 0, width, height);
-            
-            // Obtenir l'URL de données avec une qualité optimisée (0.8 = 80%)
-            const dataUrl = canvas.toDataURL('image/jpeg', 0.8);
-            resolve(dataUrl);
-          } else {
-            reject(new Error("Impossible de créer le contexte du canvas"));
-          }
-        };
-        img.onerror = () => {
-          reject(new Error("Échec du chargement de l'image"));
-        };
-      };
-      reader.onerror = () => {
-        reject(new Error("Échec de la lecture du fichier"));
-      };
-      reader.readAsDataURL(file);
-    });
+  const reader = new FileReader();
+  reader.onload = (e) => {
+    photoEditorSrc.value = String(e.target?.result || '');
+    photoEditorOpen.value = true;
   };
-
-  // Utiliser la compression avec gestion des erreurs
-  compressImage(file)
-    .then(dataUrl => {
-      const base64Content = dataUrl.split(',')[1];
-      
-      form.photo = {
-        name: file.name,
-        type: 'image/jpeg',
-        content: base64Content,
-        url: dataUrl
-      };
-
-      ElMessage.success('Photo chargée avec succès');
-    })
-    .catch(error => {
-      console.error("Erreur lors de la compression de l'image:", error);
-      ElMessage.error("Erreur lors du traitement de l'image: " + error.message);
-    });
-    
+  reader.readAsDataURL(file);
   return false;
 };
+
+function onPhotoEditorConfirm(payload: { dataUrl: string; file: File }) {
+  const base64Content = payload.dataUrl.split(',')[1] || '';
+  form.photo = {
+    name: payload.file.name,
+    type: 'image/jpeg',
+    content: base64Content,
+    url: payload.dataUrl
+  };
+  ElMessage.success('Photo chargée avec succès');
+}
 
 const handleDocumentPreview = (file: File) => {
   if (file.size > 10000000) { // 10MB limit
@@ -703,6 +637,13 @@ const emit = defineEmits<{
       </div>
     </el-form>
   </div>
+  <PhotoEditorDialog
+    v-model="photoEditorOpen"
+    :src="photoEditorSrc"
+    aspect="portrait"
+    title="Photo du professeur"
+    @confirm="onPhotoEditorConfirm"
+  />
 </template>
 
 <style scoped>

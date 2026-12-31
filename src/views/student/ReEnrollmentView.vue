@@ -36,6 +36,13 @@
             <el-option label="Ajourné" value="Ajourné" />
           </el-select>
         </el-col>
+        <el-col :xs="24" :sm="8" :md="4">
+          <el-select v-model="filters.status" placeholder="Statut" @change="applyClientFilters">
+            <el-option label="Tous" value="all" />
+            <el-option label="À réinscrire" value="pending" />
+            <el-option label="Réinscrits (audit)" value="done" />
+          </el-select>
+        </el-col>
         <el-col :xs="24" :sm="8" :md="5">
           <el-input
             v-model="filters.search"
@@ -47,6 +54,15 @@
           </el-input>
         </el-col>
       </el-row>
+      <!-- Purge totale : origine purgée → les rattachés à O restent affichés (aucun changement métier). -->
+      <el-alert
+        v-if="isSourcePurged"
+        :title="`Année d'origine ${filters.sourceYear} purgée — ${reattachedCount} reconduit(s) rattaché(s) à l'origine affichés sans changement métier.`"
+        type="warning"
+        show-icon
+        :closable="false"
+        class="origin-notice"
+      />
     </el-card>
 
     <el-card class="table-card" shadow="hover">
@@ -110,6 +126,15 @@
             <el-tag v-else type="warning" size="small">À réinscrire</el-tag>
           </template>
         </el-table-column>
+        <!-- Rattachement O (purge totale) : affichage seul, sans changement métier. -->
+        <el-table-column label="Origine O" width="130" align="center">
+          <template #default="{ row }">
+            <el-tag v-if="row.originYear" type="success" size="small" effect="plain">
+              Rattaché {{ row.originYear }}
+            </el-tag>
+            <span v-else class="muted">—</span>
+          </template>
+        </el-table-column>
         <el-table-column label="Actions" width="200" fixed="right" align="center">
           <template #default="{ row }">
             <el-button
@@ -131,12 +156,13 @@
 <script setup lang="ts">
 import { ref, computed, onMounted } from 'vue';
 import { useRouter } from 'vue-router';
-import { ElMessage } from 'element-plus';
+import { ElMessage, ElMessageBox } from 'element-plus';
 import { Document, Download, Refresh, Search } from '@element-plus/icons-vue';
 import * as XLSX from 'xlsx';
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { useYearStore } from '@/stores/yearStore';
+import { findCoveringYear } from '@/utils/schoolYear';
 import { isYearClosedError, handleYearClosedError } from '@/composables/useYearGuard';
 import { YEAR_CLOSED_CODE } from '@/types/year';
 import type { YearRepartitionResponse } from '@/types/year';
@@ -163,6 +189,8 @@ interface Candidate {
   targetGradeId: number;
   feeStatus: FeeStatus;
   alreadyReEnrolled: boolean;
+  /** Rattachement à l'origine O (purge totale) — affichage seul, jamais muté ici. */
+  originYear?: string | null;
 }
 
 interface Filters {
@@ -170,6 +198,8 @@ interface Filters {
   targetYear: string;
   gradeId?: number;
   decision: 'all' | 'Admis' | 'Ajourné';
+  /** Audit : voir les réinscrits sans dupliquer les lignes (filtre client seul). */
+  status: 'all' | 'pending' | 'done';
   search: string;
 }
 
@@ -186,20 +216,30 @@ const grades = ref<GradeLike[]>([]);
 const allCandidates = ref<Candidate[]>([]);
 const selected = ref<Candidate[]>([]);
 
-const filters = ref<Filters>({ sourceYear: '', targetYear: '', gradeId: undefined, decision: 'all', search: '' });
+const filters = ref<Filters>({ sourceYear: '', targetYear: '', gradeId: undefined, decision: 'all', status: 'all', search: '' });
 
 const sourceYear = computed(() => filters.value.sourceYear);
 const targetYear = computed(() => filters.value.targetYear || yearStore.currentSchoolYear);
+/** Contrat purge totale (affichage seul) : si l'année d'origine a été purgée,
+ * les reconduits rattachés à O restent visibles ici — aucun changement métier. */
+const isSourcePurged = computed(() => {
+  if (!filters.value.sourceYear || years.value.length === 0) return false;
+  return !years.value.some((y) => y.schoolYear === filters.value.sourceYear);
+});
+const reattachedCount = computed(() =>
+  allCandidates.value.filter((c) => (c.originYear ?? '') !== '').length,
+);
 const writeLocked = computed(() => {
   const target = years.value.find((y) => y.schoolYear === filters.value.targetYear);
   return target?.status === 'closed' || (target == null && yearStore.isClosed);
 });
 
-/** Filtres client (décision + recherche) — sans perte : `allCandidates` intact. */
+/** Filtres client (décision + statut réinscrit + recherche) — sans perte : `allCandidates` intact. */
 const filtered = computed(() => {
   const q = filters.value.search.trim().toLowerCase();
   return allCandidates.value
     .filter((c) => (filters.value.decision === 'all' ? true : c.decision === filters.value.decision))
+    .filter((c) => (filters.value.status === 'all' ? true : filters.value.status === 'done' ? c.alreadyReEnrolled : !c.alreadyReEnrolled))
     .filter((c) => (q ? `${c.firstname} ${c.lastname} ${c.matricule}`.toLowerCase().includes(q) : true));
 });
 
@@ -240,21 +280,20 @@ function normalizeDecision(raw: unknown, average: number | null): 'Admis' | 'Ajo
 }
 
 async function loadReferentials(): Promise<void> {
-  // Verrou : cible = année du menu (`YearSwitcher`), source = N-1. Aucune UI de sélection.
+  // RÈGLE DATE : cible = année dont today ∈ [start,end] (ouverte uniquement),
+  // source = N-1 (prédécesseur trié) de cette année par date. AUCUNE UI de
+  // sélection, AUCUN fallback isCurrent/plus récente : vacances/inter-année
+  // → cible vide (empty-state).
   const list = await yearStore.fetchList().catch(() => yearStore.list);
   const sorted = [...list].sort((a, b) => a.schoolYear.localeCompare(b.schoolYear));
   years.value = sorted;
-  const loginYear =
-    yearStore.currentSchoolYear ||
-    sorted.find((y) => y.isCurrent)?.schoolYear ||
-    sorted[sorted.length - 1]?.schoolYear ||
-    '';
+  const openList = sorted.filter((y) => (y.status ?? 'active') !== 'closed');
+  const dateTarget = findCoveringYear(openList as any, new Date()) as unknown as YearRepartitionResponse | null;
+  const loginYear = dateTarget?.schoolYear ?? '';
   filters.value.targetYear = loginYear;
   const targetIdx = sorted.findIndex((y) => y.schoolYear === loginYear);
   filters.value.sourceYear =
-    (targetIdx > 0 ? sorted[targetIdx - 1]?.schoolYear : sorted[sorted.length - 2]?.schoolYear) ??
-    sorted[0]?.schoolYear ??
-    '';
+    (targetIdx > 0 ? sorted[targetIdx - 1]?.schoolYear : undefined) ?? '';
   // Classes : `grade:all` puis repli `grade:getAllGrades` (AnnualPVView).
   for (const ch of ['grade:all', 'grade:getAllGrades']) {
     try {
@@ -291,19 +330,23 @@ async function loadCandidates(): Promise<void> {
   }
   loading.value = true;
   try {
-    // 1. Élèves de l'année source (filtre serveur + repli client, le backend ignore `schoolYear`).
+    // 1. Élèves de l'année source — serveur fait foi via `schoolYearMatchValues`,
+    // repli client legacy-aware (canon + civil).
+    const { matchesSchoolYearValue } = await import('@/utils/schoolYear').catch(() => ({ matchesSchoolYearValue: (a: unknown, b: string) => String(a || '') === b }));
     const studentsRes = await window.ipcRenderer.invoke('student:all', {
       page: 1,
       pageSize: 5000,
       filters: { grade: filters.value.gradeId, schoolYear: filters.value.sourceYear },
-    });
+      light: true,
+    } as any);
     const rawStudents: Array<{
       id: number; firstname: string; lastname: string; matricule?: string;
       schoolYear?: string; grade?: { id: number; name: string } | null;
+      originYear?: string | null; originSchoolYear?: string | null; stagedFrom?: string | null;
     }> = Array.isArray(studentsRes?.data)
       ? studentsRes.data
       : (studentsRes?.data?.students ?? []);
-    const sourceStudents = rawStudents.filter((s) => (s.schoolYear || '') === filters.value.sourceYear);
+    const sourceStudents = rawStudents.filter((s) => matchesSchoolYearValue(s.schoolYear, filters.value.sourceYear));
 
     // 2. Élèves déjà présents en année cible — m5 : clé `studentId|schoolYear`,
     // jamais `matricule|nom` (collisions homonymes, matricules réassignés).
@@ -313,12 +356,13 @@ async function loadCandidates(): Promise<void> {
         page: 1,
         pageSize: 5000,
         filters: { schoolYear: filters.value.targetYear },
-      });
+        light: true,
+      } as any);
       const rawTarget: typeof rawStudents = Array.isArray(targetRes?.data)
         ? targetRes.data
         : (targetRes?.data?.students ?? []);
       for (const s of rawTarget) {
-        if ((s.schoolYear || '') === filters.value.targetYear) targetIds.add(s.id);
+        if (matchesSchoolYearValue(s.schoolYear, filters.value.targetYear)) targetIds.add(s.id);
       }
     } catch {
       /* année cible illisible : on s'appuie sur les paiements cibles */
@@ -348,49 +392,29 @@ async function loadCandidates(): Promise<void> {
       }),
     );
 
-    // 4. Paiements → statut frais SCOPPÉ année cible (m5) + déjà réinscrit.
-    // m5 : pas de `Promise.all` unbounded (N+1) — pool de 6, pas de canal
-    // batch paiement côté backend (`payment:getByStudent` uniquement).
+    // 4. Paiements → statut frais SCOPÉ année cible (m5) + déjà réinscrit.
+    // Statuts calculés en UN appel backend groupé (fin du N+1 payment:getByStudent
+    // qui exécutait computeBalance + audit par élève).
     const targetYear = filters.value.targetYear;
     const feeByStudent = new Map<number, { feeStatus: FeeStatus; paidTargetYear: boolean }>();
-    const queue = [...sourceStudents];
-    const workers = Array.from({ length: Math.min(6, Math.max(1, queue.length)) }, async () => {
-      while (queue.length > 0) {
-        const s = queue.shift();
-        if (!s) break;
-        try {
-          const payRes = await window.ipcRenderer.invoke('payment:getByStudent', s.id);
-          const data = payRes?.data as {
-            totalDue?: number; totalPaid?: number; totalRemaining?: number;
-            payments?: Array<{ schoolYear?: string; amount?: number }>;
-          } | null;
-          const pays = Array.isArray(data?.payments) ? data.payments : [];
-          const targetPays = pays.filter((p) => (p.schoolYear || '') === targetYear);
-          if (targetPays.length === 0) {
-            // Aucun paiement année cible : impayé cible (pas "unknown" global).
-            feeByStudent.set(s.id, { feeStatus: pays.length > 0 ? 'unpaid' : 'unknown', paidTargetYear: false });
-            continue;
+    try {
+      const studentIds = sourceStudents.map((s) => s.id);
+      const batchRes = await window.ipcRenderer.invoke('payment:getFeeStatusesBatch', { studentIds, schoolYear: targetYear });
+      const statuses = (batchRes?.data?.statuses ?? {}) as Record<string | number, { feeStatus?: FeeStatus; paidTargetYear?: boolean }>;
+      if (batchRes?.success !== false) {
+        for (const s of sourceStudents) {
+          const st = statuses[s.id] ?? statuses[String(s.id)];
+          if (st) {
+            feeByStudent.set(s.id, {
+              feeStatus: (st.feeStatus ?? 'unknown') as FeeStatus,
+              paidTargetYear: Boolean(st.paidTargetYear),
+            });
           }
-          // Scoppé cible uniquement : on n'utilise JAMAIS les totaux globaux.
-          const targetPaid = targetPays.reduce((a, p) => a + Number(p.amount ?? 0), 0);
-          let feeStatus: FeeStatus;
-          if (targetPaid <= 0) {
-            feeStatus = 'unpaid';
-          } else {
-            const due = Number(data?.totalDue ?? 0);
-            const paid = Number(data?.totalPaid ?? 0);
-            // Si les totaux portent sur la seule année cible, on peut conclure "soldé".
-            const scoped = pays.length === targetPays.length && due > 0;
-            const remaining = scoped ? Math.max(0, due - paid) : NaN;
-            feeStatus = scoped && remaining <= 0 ? 'paid' : 'partial';
-          }
-          feeByStudent.set(s.id, { feeStatus, paidTargetYear: true });
-        } catch {
-          feeByStudent.set(s.id, { feeStatus: 'unknown', paidTargetYear: false });
         }
       }
-    });
-    await Promise.all(workers);
+    } catch (error) {
+      console.warn('Statuts de frais groupés indisponibles :', error);
+    }
     // Index cible par `studentId|schoolYear` (m5) pour un test `already` sans collision.
     const targetYearKeys = new Set([...targetIds].map((id) => studentYearKey(id, targetYear)));
     const built: Candidate[] = sourceStudents.map((s) => {
@@ -398,6 +422,10 @@ async function loadCandidates(): Promise<void> {
       const decision = normalizeDecision(rank?.decision, rank?.average ?? null);
       const fee = feeByStudent.get(s.id) ?? { feeStatus: 'unknown' as FeeStatus, paidTargetYear: false };
       const sourceGradeId = s.grade?.id ?? 0;
+      // Rattachement O (purge totale) : champ backend s'il existe, sinon repli
+      // sourceYear quand déjà réinscrit (affichage seul, sans changement métier).
+      const stagedOrigin = (s.originYear ?? s.originSchoolYear ?? s.stagedFrom ?? null) as string | null;
+      const already = targetYearKeys.has(studentYearKey(s.id, targetYear)) || fee.paidTargetYear;
       return {
         id: s.id,
         firstname: s.firstname,
@@ -409,7 +437,8 @@ async function loadCandidates(): Promise<void> {
         decision,
         targetGradeId: defaultTargetGrade(sourceGradeId, decision),
         feeStatus: fee.feeStatus,
-        alreadyReEnrolled: targetYearKeys.has(studentYearKey(s.id, targetYear)) || fee.paidTargetYear,
+        alreadyReEnrolled: already,
+        originYear: stagedOrigin ?? (already ? filters.value.sourceYear : null),
       } satisfies Candidate;
     });
     allCandidates.value = built;
@@ -461,6 +490,16 @@ async function invokeReEnroll(row: Candidate): Promise<{ ok: boolean; already: b
 
 async function reEnroll(row: Candidate): Promise<void> {
   if (row.alreadyReEnrolled || writeLocked.value) return;
+  // 100% manuel : confirmation explicite obligatoire avant tout `student:reEnroll`.
+  try {
+    await ElMessageBox.confirm(
+      `Réinscrire ${row.firstname} ${row.lastname} (${row.sourceGradeName}) en ${filters.value.targetYear} ?`,
+      'Confirmer la réinscription',
+      { confirmButtonText: 'Réinscrire', cancelButtonText: 'Annuler', type: 'warning' },
+    );
+  } catch {
+    return;
+  }
   try {
     const { already } = await invokeReEnroll(row);
     ElMessage.success(
@@ -481,6 +520,16 @@ async function reEnroll(row: Candidate): Promise<void> {
 async function batchReEnroll(): Promise<void> {
   const todo = selected.value.filter((r) => !r.alreadyReEnrolled);
   if (todo.length === 0 || writeLocked.value) return;
+  // 100% manuel : confirmation explicite obligatoire avant tout lot.
+  try {
+    await ElMessageBox.confirm(
+      `Réinscrire ${todo.length} élève(s) en ${filters.value.targetYear} ?`,
+      'Confirmer la réinscription en lot',
+      { confirmButtonText: 'Réinscrire le lot', cancelButtonText: 'Annuler', type: 'warning' },
+    );
+  } catch {
+    return;
+  }
   batchLoading.value = true;
   try {
     // B1 : `student:reEnrollBatch` d'abord (lot serveur, frais idempotents),
@@ -625,6 +674,11 @@ onMounted(async () => {
   flex-direction: column;
   gap: 16px;
   padding: 16px;
+  /* FIX GLOBAL SCROLL : page scrollable (hauteur viewport - header). */
+  height: calc(100vh - 70px);
+  overflow-y: auto;
+  box-sizing: border-box;
+  background: var(--app-page-bg-color, #f5f5f5);
 }
 .card-header {
   display: flex;
@@ -642,6 +696,9 @@ onMounted(async () => {
   font-weight: 600;
   color: var(--el-text-color-regular);
   white-space: nowrap;
+}
+.origin-notice {
+  margin-top: 12px;
 }
 .student-cell {
   display: flex;

@@ -230,6 +230,11 @@ import {
   Check, Document, SuccessFilled, Star
 } from '@element-plus/icons-vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
+import { useYearStore } from '@/stores/yearStore';
+
+function scopedYear(): string | undefined {
+  try { return useYearStore().currentSchoolYear || undefined } catch { return undefined }
+}
 
 type CalculationStrategy = 'WEIGHTED' | 'SIMPLE';
 
@@ -365,11 +370,13 @@ const loadConfig = async () => {
 
   loading.value = true;
   try {
+    const sy = scopedYear();
     const response = await window.ipcRenderer.invoke('grade-config:get', {
       schoolId: context.schoolId,
       classId: context.classId,
       subjectId: context.subjectId,
-      period: selectedPeriod.value
+      period: selectedPeriod.value,
+      ...(sy ? { schoolYear: sy } : {}),
     });
 
     if (response.success && response.data) {
@@ -405,13 +412,14 @@ const loadConfig = async () => {
 };
 
 const resetToDefaults = () => {
-  form.finalGradeBase = 20;
+  const primary = classLevel.value === 'PRIMAIRE' || classLevel.value === 'PRESCOLAIRE';
+  form.finalGradeBase = primary ? 10 : 20;
   form.calculationStrategy = 'WEIGHTED';
   form.normalizeScores = true;
   form.description = '';
-  form.categories = [
-    { name: 'Devoir', code: 'DEV', weight: 1, defaultMaxScore: 20, color: '#3498db', displayOrder: 0, isExam: false }
-  ];
+  form.categories = primary
+    ? [{ name: 'Composition', code: 'COMPO', weight: 1, defaultMaxScore: 10, color: '#3498db', displayOrder: 0, isExam: true }]
+    : [{ name: 'Devoir', code: 'DEV', weight: 1, defaultMaxScore: 20, color: '#3498db', displayOrder: 0, isExam: false }];
 };
 
 const saveConfig = async () => {

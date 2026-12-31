@@ -64,7 +64,7 @@
       <div class="info-item">
         <el-icon><EditPen /></el-icon>
         <span class="info-label">Base de notation:</span>
-        <span class="info-value">{{ classConfig?.finalGradeBase || 20 }}</span>
+        <span class="info-value">{{ notationBase }}</span>
       </div>
     </div>
 
@@ -206,7 +206,8 @@ import {ref, computed, onMounted, watch} from 'vue';
 import * as XLSX from 'xlsx';
 import { ElMessage } from 'element-plus';
 import { Document, Download, Loading, Warning, School, Calendar, TrendCharts, EditPen } from '@element-plus/icons-vue';
-import { getAppreciation } from '@/utils/grade';
+import { getAppreciation, baseForLevel } from '@/utils/grade';
+import { getPrintAutoFitTag } from '@/utils/printHeader';
 import { useYearStore } from '@/stores/yearStore';
 
  interface CentralizedRanking {
@@ -260,6 +261,8 @@ const currentPage = ref(1);
 const pageSize = ref(20);
 const classConfig = ref<GradeConfig | null>(null);
 const currentClass = ref<Grade | null>(null);
+const currentLevel = computed(() => (currentClass.value as any)?.level ?? (currentClass.value as any)?.type ?? null);
+const notationBase = computed(() => baseForLevel(currentLevel.value, classConfig.value?.finalGradeBase));
 const schoolInfo = ref<any>(null);
 
 const sortedCourses = computed(() => {
@@ -380,10 +383,10 @@ const getStudentAverage = (student: CentralizedRanking): string => {
 const getStudentObservation = (student: CentralizedRanking): string => {
    if (!student.scores || student.scores.length === 0) return '-';
 
-   const base = classConfig?.finalGradeBase || 20;
+   const base = notationBase.value;
    const generalAvg = student.generalAverage;
 
-   return getAppreciation(generalAvg, base);
+   return getAppreciation(generalAvg, base, currentLevel.value);
  };
 
 const getWeightedScore = (student: CentralizedRanking, courseId: number): string | null => {
@@ -442,10 +445,12 @@ const loadGradeConfig = async (gradeId: number) => {
           schoolInfo.value.logo = `data:${logoResult.data.type};base64,${base64}`;
         }
       }
+      const syCfg = useYearStore().currentSchoolYear || undefined;
       const configResult = await window.ipcRenderer.invoke('grade-config:get', {
         schoolId: schoolId,
         classId: gradeId,
-        period: filters.value.period
+        period: filters.value.period,
+        ...(syCfg ? { schoolYear: syCfg } : {}),
       });
 
       if (configResult.success && configResult.data) {
@@ -473,10 +478,12 @@ const loadGradeConfigForPDF = async (gradeId: number) => {
           schoolInfo.value.logo = `data:${logoResult.data.type};base64,${base64}`;
         }
       }
+      const syPdf = useYearStore().currentSchoolYear || undefined;
       const configResult = await window.ipcRenderer.invoke('grade-config:get', {
         schoolId: schoolId,
         classId: gradeId,
-        period: filters.value.period
+        period: filters.value.period,
+        ...(syPdf ? { schoolYear: syPdf } : {}),
       });
 
       if (configResult.success && configResult.data) {
@@ -493,7 +500,7 @@ const loadGradeConfigForPDF = async (gradeId: number) => {
 
  // Fonction utilitaire pour sérialiser les données pour IPC
 const serializeForIPC = () => {
-  const base = classConfig?.finalGradeBase || 20;
+  const base = notationBase.value;
   const className = currentClass?.name || (filters.value.gradeId ? grades.value.find(g => g.id === filters.value.gradeId)?.name : 'Toutes');
 
   // Sérialiser les informations de l'école
@@ -944,6 +951,7 @@ const serializeForIPC = () => {
       </tfoot>
     </table>
   </div>
+${getPrintAutoFitTag()}
 </body>
 </html>`;
   };
@@ -957,7 +965,7 @@ const exportToExcel = async () => {
       return;
     }
 
-    const base = classConfig?.finalGradeBase || 20;
+    const base = notationBase.value;
     const className = currentClass?.name || (filters.value.gradeId ? grades.value.find(g => g.id === filters.value.gradeId)?.name : 'Toutes');
 
 

@@ -1,4 +1,9 @@
 export const planningRoutes = [
+  {
+    path: "/planning/general",
+    name: "TimetableGeneral",
+    component: () => import("@/views/planning/TimetableGeneralView.vue"),
+  },
   // Routes pour les élèves
   {
     path: "/planning/students/absences",

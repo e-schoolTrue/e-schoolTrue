@@ -1,4 +1,4 @@
-import { Repository } from "typeorm";
+import { In, Repository } from "typeorm";
 import { StudentEntity } from "../entities/students";
 import { ParentEntity } from "../entities/parents";
 import { GradeEntity } from "../entities/grade";
@@ -553,12 +553,38 @@ export class StudentService {
             void _explicitParentId;
             const parentRef = await this.resolveParentForStudentPayload(studentData as Record<string, unknown>);
 
+            // Garde année nouvelle vide : schoolYear canonique explicite, défaut année
+            // courante résolue (jamais NULL persistant, jamais de bascule silencieuse).
+            // Refuse l'écriture si année clôturée (YEAR_CLOSED). Tracé via audit.
+            const { normalizeSchoolYear: normalizeSYCreate } = await import("../lib/schoolYear");
+            const { resolveTargetSchoolYear: resolveSYCreate, requireYearWritable: requireYWCreate } = await import("../lib/yearGuard");
+            const rawSYCreate = (studentData as any)?.schoolYear;
+            if (rawSYCreate != null && String(rawSYCreate).trim() !== "" && !normalizeSYCreate(rawSYCreate)) {
+                return {
+                    success: false,
+                    data: null,
+                    message: "Année scolaire invalide (attendu YYYY-YYYY).",
+                    error: "INVALID_SCHOOL_YEAR",
+                };
+            }
+            const targetSYCreate = normalizeSYCreate(rawSYCreate) ?? await resolveSYCreate();
+            try {
+                await requireYWCreate({ schoolYear: targetSYCreate });
+            } catch (e: any) {
+                const msg = String(e?.message ?? e);
+                if (/YEAR_CLOSED/.test(msg)) {
+                    return { success: false, data: null, error: msg, message: "Année scolaire clôturée : création refusée" };
+                }
+                throw e;
+            }
+
             // Utilisation de la transaction pour garantir l'intégrité des données
             const dataSource = AppDataSource.getInstance();
             const result = await dataSource.manager.transaction(async transactionalEntityManager => {
                 // Créer l'étudiant
                 const student = this.studentRepository.create({
                     ...studentFlat,
+                    schoolYear: targetSYCreate,
                     isNew: studentData.isNew !== false,
                     grade: grade || undefined,
                 });
@@ -616,6 +642,24 @@ export class StudentService {
             // Mise à jour des statistiques du tableau de bord
             await this.dashboardService.getStats();
 
+            // Audit qui crée : année persistée + isNew + created_at (best-effort).
+            try {
+                await (global as any).auditLogService?.record({
+                    action: "create",
+                    targetEntity: "Student",
+                    targetId: (result as any)?.id != null ? String((result as any).id) : null,
+                    summary: `Création élève ${(result as any)?.firstname ?? ""} ${(result as any)?.lastname ?? ""} en ${targetSYCreate}`.trim(),
+                    metadata: {
+                        schoolYear: targetSYCreate,
+                        isNew: (result as any)?.isNew ?? studentData.isNew !== false,
+                        created_at: (result as any)?.created_at ?? new Date().toISOString(),
+                        gradeId: (studentData as any)?.gradeId ?? null,
+                        explicitSchoolYear: rawSYCreate ?? null,
+                    },
+                    actor: await (global as any).authService?.getCurrentUser?.().then((u: any) => u ? { id: u.id, username: u.username, role: u.role, displayName: u.displayName ?? null } : null).catch(() => null),
+                });
+            } catch { /* audit best-effort */ }
+
             return {
                 success: true,
                 data: result ? this.mapToIStudentDetails(result) : null,
@@ -633,7 +677,12 @@ export class StudentService {
         }
     }
 
-    // Récupérer tous les étudiants
+    // Récupérer tous les étudiants — TOUJOURS scopé par année scolaire.
+    // Contrat année-stricte : données intrinsèques par année ; seules les configs sont clonées.
+    // - filters.schoolYear absent ou invalide → défaut année courante via resolveTargetSchoolYear()
+    //   (compat : jamais de throw brutal, warn tracé), sinon filtre IN schoolYearMatchValues.
+    // - Rétro-compat legacy : les lignes historiques stockent '2026' alors que le filtre
+    //   est normalisé en '2026-2027' → matcher les deux (canon + civil).
     async getAllStudents(options: {
         page: number;
         pageSize: number;
@@ -641,29 +690,60 @@ export class StudentService {
             studentFullName?: string;
             grade?: number;
             schoolYear?: string;
-        }
+        };
+        light?: boolean;
     }): Promise<{ students: StudentEntity[], total: number }> {
         try {
             const { page, pageSize, filters } = options;
             const qb = this.studentRepository.createQueryBuilder("student")
-                .leftJoinAndSelect("student.photo", "photo")
-                .leftJoinAndSelect("student.documents", "documents")
                 .leftJoinAndSelect("student.grade", "grade");
+            if (!(options as any).light) {
+                qb.leftJoinAndSelect("student.photo", "photo")
+                    .leftJoinAndSelect("student.documents", "documents");
+            }
 
-            if (filters.studentFullName) {
-                const searchName = `%${filters.studentFullName.toLowerCase()}%`;
-                qb.where("LOWER(student.firstname || ' ' || student.lastname) LIKE :searchName", { searchName });
+            const searchTerm = String(filters.studentFullName ?? "").trim();
+            if (searchTerm) {
+                const searchName = `%${searchTerm.toLowerCase()}%`;
+                const digits = searchTerm.replace(/[^0-9]/g, "").replace(/^00/, "");
+                const phoneNorm = (col: string) =>
+                    `REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(${col},''),' ',''),'-',''),'.',''),'(',''),')',''),'+','')`;
+                qb.leftJoin("student.parent", "parent");
+                const clauses = [
+                    "LOWER(student.firstname || ' ' || student.lastname) LIKE :searchName",
+                    "LOWER(COALESCE(student.matricule,'')) LIKE :searchName",
+                    "LOWER(COALESCE(student.famillyPhone,'')) LIKE :searchName",
+                    "LOWER(COALESCE(student.personalPhone,'')) LIKE :searchName",
+                    "LOWER(COALESCE(parent.famillyPhone,'')) LIKE :searchName",
+                    "LOWER(COALESCE(parent.fatherFirstname || ' ' || parent.fatherLastname,'')) LIKE :searchName",
+                    "LOWER(COALESCE(parent.motherFirstname || ' ' || parent.motherLastname,'')) LIKE :searchName",
+                ];
+                const params: Record<string, unknown> = { searchName };
+                if (digits.length >= 3) {
+                    params.phoneDigits = `%${digits}%`;
+                    clauses.push(
+                        `${phoneNorm("student.famillyPhone")} LIKE :phoneDigits`,
+                        `${phoneNorm("student.personalPhone")} LIKE :phoneDigits`,
+                        `${phoneNorm("parent.famillyPhone")} LIKE :phoneDigits`,
+                        `${phoneNorm("parent.normalizedPhone")} LIKE :phoneDigits`,
+                    );
+                }
+                qb.where(`(${clauses.join(" OR ")})`, params);
             }
 
             if (filters.grade) {
                 qb.andWhere("student.grade.id = :gradeId", { gradeId: filters.grade });
             }
 
-            if (filters.schoolYear) {
-                const { schoolYearMatchValues } = await import("../lib/schoolYear");
-                // Rétro-compat legacy : les lignes historiques stockent '2026'
-                // alors que le filtre est normalisé en '2026-2027' → matcher les deux.
-                const sys = schoolYearMatchValues(filters.schoolYear);
+            {
+                const { normalizeSchoolYear, schoolYearMatchValues } = await import("../lib/schoolYear");
+                const { resolveTargetSchoolYear } = await import("../lib/yearGuard");
+                const raw = (filters as any)?.schoolYear;
+                if (raw != null && String(raw).trim() !== "" && !normalizeSchoolYear(raw)) {
+                    console.warn(`[studentService.getAllStudents] schoolYear invalide "${String(raw).slice(0, 32)}" → année courante (compat)`);
+                }
+                const canon = await resolveTargetSchoolYear(raw);
+                const sys = schoolYearMatchValues(canon);
                 qb.andWhere("student.schoolYear IN (:...sys)", { sys });
             }
 
@@ -755,13 +835,27 @@ export class StudentService {
             }
 
             const { gradeId, ...otherData } = studentData as any;
-            const touchesYear = (otherData as any)?.schoolYear != null || gradeId != null;
+            // Garde anti-bascule silencieuse : seul un schoolYear EXPLICITE et canonique
+            // dans le payload peut changer l'année. Jamais de défaut vers l'année
+            // courante ici (sinon toute édition de grade sous login N+1 migrerait
+            // silencieusement l'élève vers N+1). schoolYear invalide fourni → refus.
+            const { normalizeSchoolYear: normalizeSYUpd } = await import("../lib/schoolYear");
+            const rawExplicitYear = (otherData as any)?.schoolYear;
+            const hasExplicitYear = rawExplicitYear != null && String(rawExplicitYear).trim() !== "";
+            if (hasExplicitYear && !normalizeSYUpd(rawExplicitYear)) {
+                return { success: false, data: null, error: "INVALID_SCHOOL_YEAR", message: "Année scolaire invalide (attendu YYYY-YYYY)" };
+            }
+            const explicitYear = hasExplicitYear ? (normalizeSYUpd(rawExplicitYear) as string) : null;
+            const prevSchoolYear = (existingStudent as any)?.schoolYear ?? null;
+            const touchesYear = hasExplicitYear || gradeId != null;
             if (touchesYear) {
                 try {
                     const { requireYearWritable } = await import("../lib/yearGuard");
+                    // Vérifie l'année qui sera effectivement touchée : explicite si
+                    // fournie, sinon l'année porteuse de l'élève (pas la courante).
                     const { normalizeSchoolYear } = await import("../lib/schoolYear");
-                    const rawYear = (otherData as any)?.schoolYear ?? (existingStudent as any)?.schoolYear;
-                    const canon = normalizeSchoolYear(rawYear) ?? (typeof rawYear === "string" ? rawYear : undefined);
+                    const checkRaw = hasExplicitYear ? explicitYear : prevSchoolYear;
+                    const canon = (checkRaw != null ? normalizeSchoolYear(checkRaw) : null) ?? (typeof checkRaw === "string" && checkRaw.trim() !== "" ? checkRaw : undefined);
                     await requireYearWritable({ schoolYear: canon });
                 } catch (e: any) {
                     const msg = String(e?.message ?? e);
@@ -778,6 +872,10 @@ export class StudentService {
             // (`@RelationId` non persisté — on passe par la relation `parent`).
             const { parentId: _nextParentId, ...flatUpdate } = otherData as Record<string, unknown>;
             void _nextParentId;
+            // Sans schoolYear explicite, ne jamais écraser l'année porteuse
+            // (ex. `schoolYear: undefined` issu d'un formulaire pré-rempli login).
+            if (!hasExplicitYear) delete (flatUpdate as Record<string, unknown>).schoolYear;
+            else (flatUpdate as Record<string, unknown>).schoolYear = explicitYear;
             Object.assign(existingStudent, flatUpdate);
 
             // Option B Table Parent (double-écriture, à-plat conservé) :
@@ -831,18 +929,47 @@ export class StudentService {
 
             if (isReEnrollment) {
                 // B1: changement de grade = réinscription → frais de RÉINSCRIPTION
-                // idempotents (jamais createInitial). Délègue au chemin canonique.
+                // idempotents (jamais createInitial). L'année facturée est
+                // l'année EXPLICITE si fournie, sinon l'année porteuse conservée
+                // (jamais de défaut vers la courante → pas de migration silencieuse
+                // N → N+1). Seul reEnrollStudent change explicitement d'année.
                 try {
                     const { normalizeSchoolYear } = await import("../lib/schoolYear");
                     const { resolveTargetSchoolYear } = await import("../lib/yearGuard");
-                    const raw = (otherData as any)?.schoolYear ?? (updatedStudent as any)?.schoolYear;
-                    const canon = normalizeSchoolYear(raw) ?? await resolveTargetSchoolYear();
-                    (updatedStudent as any).schoolYear = canon;
-                    await this.studentRepository.save(updatedStudent as any).catch(() => null);
+                    const rawForFee = hasExplicitYear ? explicitYear : (updatedStudent as any)?.schoolYear;
+                    let canon = normalizeSchoolYear(rawForFee);
+                    if (!canon) {
+                        // Repli legacy uniquement : ligne historique sans année
+                        // canonique (NULL/pré-colonne) → frais sur l'année courante
+                        // + réparation persistée. Jamais appliqué à une année
+                        // porteuse canonique (pas de migration N→N+1 implicite).
+                        const fallback = await resolveTargetSchoolYear();
+                        console.warn(`[updateStudent] année porteuse legacy "${String(rawForFee ?? "").slice(0, 16)}" → réparation ${fallback} (frais + persist)`);
+                        canon = fallback;
+                        (updatedStudent as any).schoolYear = canon;
+                        await this.studentRepository.save(updatedStudent as any).catch(() => null);
+                    }
                     await this.paymentService.createReInscriptionFee(updatedStudent.id, canon);
                 } catch (e) {
                     console.warn("[updateStudent] createReInscriptionFee ignoré:", e);
                 }
+                // Audit bascule grade (année inchangée sauf explicite).
+                try {
+                    await (global as any).auditLogService?.record({
+                        action: "update",
+                        targetEntity: "Student",
+                        targetId: String(updatedStudent.id),
+                        summary: `Changement de classe élève #${updatedStudent.id} (${prevSchoolYear ?? "?"} → ${(updatedStudent as any)?.schoolYear ?? "?"})`,
+                        metadata: {
+                            prevSchoolYear,
+                            schoolYear: (updatedStudent as any)?.schoolYear ?? null,
+                            explicitSchoolYear: explicitYear,
+                            gradeId: gradeId ?? null,
+                            isNew: (updatedStudent as any)?.isNew ?? null,
+                        },
+                        actor: await (global as any).authService?.getCurrentUser?.().then((u: any) => u ? { id: u.id, username: u.username, role: u.role, displayName: u.displayName ?? null } : null).catch(() => null),
+                    });
+                } catch { /* audit best-effort */ }
             }
 
             return {
@@ -931,10 +1058,18 @@ export class StudentService {
         }
     }
 
-    // Obtenir le total des étudiants
-    async getTotalStudents(): Promise<IStudentCountResponse> {
+    // Obtenir le total des étudiants — TOUJOURS scopé par année (défaut courante, compat).
+    // Annuaire global interdit : le total sans année n'a pas de sens métier (fuite inter-années).
+    async getTotalStudents(schoolYear?: string): Promise<IStudentCountResponse> {
         try {
-            const total = await this.studentRepository.count();
+            const { normalizeSchoolYear, schoolYearMatchValues } = await import("../lib/schoolYear");
+            const { resolveTargetSchoolYear } = await import("../lib/yearGuard");
+            if (schoolYear != null && String(schoolYear).trim() !== "" && !normalizeSchoolYear(schoolYear)) {
+                console.warn(`[studentService.getTotalStudents] schoolYear invalide "${String(schoolYear).slice(0, 32)}" → année courante (compat)`);
+            }
+            const canon = await resolveTargetSchoolYear(schoolYear);
+            const sys = schoolYearMatchValues(canon);
+            const total = await this.studentRepository.count({ where: { schoolYear: In(sys) } as any });
             return {
                 success: true,
                 data: total,
@@ -951,17 +1086,24 @@ export class StudentService {
         }
     }
 
-    async searchStudents(searchTerm: string): Promise<IStudentServiceResponse> {
+    // Recherche scopée par année (défaut courante, compat + warn si invalide).
+    // Le OR noms est parenthésé pour ne jamais fuir hors de l'année.
+    async searchStudents(searchTerm: string, schoolYear?: string): Promise<IStudentServiceResponse> {
         try {
+            const { normalizeSchoolYear, schoolYearMatchValues } = await import("../lib/schoolYear");
+            const { resolveTargetSchoolYear } = await import("../lib/yearGuard");
+            if (schoolYear != null && String(schoolYear).trim() !== "" && !normalizeSchoolYear(schoolYear)) {
+                console.warn(`[studentService.searchStudents] schoolYear invalide "${String(schoolYear).slice(0, 32)}" → année courante (compat)`);
+            }
+            const canon = await resolveTargetSchoolYear(schoolYear);
+            const sys = schoolYearMatchValues(canon);
             const students = await this.studentRepository
                 .createQueryBuilder("student")
                 .leftJoinAndSelect("student.photo", "photo")
                 .leftJoinAndSelect("student.documents", "documents")
                 .leftJoinAndSelect("student.grade", "grade")
-                .where("student.firstname LIKE :searchTerm", { searchTerm: `%${searchTerm}%` })
-                .orWhere("student.lastname LIKE :searchTerm", { searchTerm: `%${searchTerm}%` })
-                .orWhere("student.fatherFirstname LIKE :searchTerm", { searchTerm: `%${searchTerm}%` })
-                .orWhere("student.fatherLastname LIKE :searchTerm", { searchTerm: `%${searchTerm}%` })
+                .where("student.schoolYear IN (:...sys)", { sys })
+                .andWhere("(student.firstname LIKE :searchTerm OR student.lastname LIKE :searchTerm OR student.fatherFirstname LIKE :searchTerm OR student.fatherLastname LIKE :searchTerm)", { searchTerm: `%${searchTerm}%` })
                 .getMany();
 
             return {
@@ -980,10 +1122,21 @@ export class StudentService {
         }
     }
 
-    async getStudentsByGrade(gradeId: number): Promise<IStudentServiceResponse> {
+    // Élèves d'une classe — scopé par année via grade.schoolYear implicite (élèves porteurs de schoolYear).
+    // schoolYear absent → année courante + warn (compat) ; invalide → VALIDATION. Ne pas élargir sans année.
+    async getStudentsByGrade(gradeId: number, schoolYear?: string): Promise<IStudentServiceResponse> {
         try {
+            const { schoolYearMatchValues } = await import("../lib/schoolYear");
+            const { resolveStrictSchoolYear } = await import("../lib/yearGuard");
+            let canon: string;
+            try {
+                canon = await resolveStrictSchoolYear(schoolYear, "student:getByGrade");
+            } catch (e) {
+                return { success: false, data: null, message: e instanceof Error ? e.message : "Année scolaire invalide", error: "VALIDATION" };
+            }
+            const sys = schoolYearMatchValues(canon);
             const students = await this.studentRepository.find({
-                where: { grade: { id: gradeId } },
+                where: { grade: { id: gradeId }, schoolYear: In(sys) } as any,
                 relations: ["photo", "documents", "grade"]
             });
 

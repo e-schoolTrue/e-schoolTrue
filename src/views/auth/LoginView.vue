@@ -7,6 +7,7 @@ import { useRouter } from 'vue-router'
 import type { FormInstance } from 'element-plus'
 import { useUserStore } from '@/stores/userStore'
 import { useYearStore, PENDING_DB_REFRESH_KEY } from '@/stores/yearStore'
+import { findCoveringYear } from '@/utils/schoolYear'
 
 const router = useRouter()
 const userStore = useUserStore()
@@ -22,10 +23,26 @@ const formData = reactive({
   yearId: null as number | null,
 })
 
-/** Années existantes triées (100% manuelles — AUCUNE auto-création, MANUAL_ONLY).
- * L'option N+1 auto a été supprimée (MANUAL_ONLY) : si la liste est
- * vide, le select affiche « Aucune année ouverte — créez-la manuellement ». */
-const yearOptions = computed(() => [...yearStore.list].sort((a, b) => a.schoolYear.localeCompare(b.schoolYear)))
+/** Années UNIQUES pour le login (MANUAL_ONLY, 100% manuelles — AUCUNE auto-création).
+ * La liste brute contient 1 ligne PAR NIVEAU (préscolaire/primaire/secondaire
+ * partagent le même `schoolYear`) : sans déduplication `2025-2026` apparaît
+ * 3 fois. On expose 1 entrée par année normalisée (représentant `isCurrent`
+ * en priorité), tri décroissant. Le niveau reste dans `yearStore.list` pour
+ * l'après-login (`getCurrent(level)` / bascule multi-niveaux). */
+const yearOptions = computed(() => yearStore.distinctSchoolYears)
+
+/** schoolYear en cours PAR DATE (today ∈ [start,end]) — badge "(en cours)" du select. */
+const dateCurrentSchoolYear = computed(() => {
+  try {
+    const covering = findCoveringYear(
+      yearStore.list.filter((y) => (y as { status?: string }).status !== 'closed'),
+      new Date(),
+    ) as unknown as { schoolYear?: string } | null
+    return covering?.schoolYear ?? null
+  } catch {
+    return null
+  }
+})
 
 const loadYears = async () => {
   yearsLoading.value = true
@@ -53,10 +70,28 @@ const loadYears = async () => {
         }
       }
     }
-    const years = pendingRefresh ? [...yearStore.list] : await yearStore.fetchList()
-    // Défaut : année `isCurrent`, sinon dernière.
-    const current = years.find((y) => y.isCurrent) ?? years[years.length - 1]
-    formData.yearId = current?.id ?? null
+    if (!pendingRefresh) {
+      try {
+        await yearStore.fetchList()
+      } catch {
+        /* best-effort : liste partielle quand même affichée */
+      }
+    }
+    const years = [...yearStore.distinctSchoolYears]
+    // RÈGLE DATE : défaut = année dont today ∈ [start,end] (ouverte uniquement).
+    // Vacances/inter-année → null (empty-state, AUCUN fallback plus récente).
+    const today = new Date()
+    const openYears = years.filter((y) => (y as { status?: string }).status !== 'closed')
+    // La liste login est dédupliquée par schoolYear : on vérifie la couverture
+    // sur les lignes brutes (niveaux aux plages distinctes), puis on mappe.
+    const rawCovering = findCoveringYear(
+      yearStore.list.filter((y) => (y as { status?: string }).status !== 'closed'),
+      today,
+    ) as unknown as { schoolYear?: string } | null
+    const current = rawCovering
+      ? (years.find((y) => y.schoolYear === rawCovering.schoolYear) ?? openYears.find((y) => y.schoolYear === rawCovering.schoolYear) ?? null)
+      : (findCoveringYear(openYears as any, today) as unknown as { id?: number } | null)
+    formData.yearId = (current as { id?: number } | null)?.id ?? null
   } catch {
     formData.yearId = null
   } finally {
@@ -95,7 +130,7 @@ const rules = {
   ],
   password: [
     { required: true, message: 'Requis', trigger: 'blur' },
-    { min: 6, message: 'Min. 6 caractères', trigger: 'blur' }
+    { min: 4, message: 'Min. 4 caractères', trigger: 'blur' }
   ]
 }
 
@@ -118,12 +153,20 @@ const handleLogin = async () => {
             if (result.success && result.data) {
                 // Chaînage plan V3 : user PUIS année.
                 userStore.setUser(result.data);
-                const chosen = yearStore.list.find((y) => y.id === formData.yearId) ?? null;
+                const chosen = yearStore.list.find((y) => y.id === formData.yearId)
+                  ?? yearStore.distinctSchoolYears.find((y) => y.id === formData.yearId)
+                  ?? null;
                 if (chosen?.id != null) {
                     try {
-                        await yearStore.setActiveYear(chosen.id);
+                        // VIEW (consultation manuelle) : affiche l'année choisie
+                        // (open OU closed en lecture seule), même hors plage date
+                        // ou passée — JAMAIS de refus YEAR_OUT_OF_RANGE ici.
+                        // Le badge « (en cours) » reste par date (findCoveringYear).
+                        // La promotion isCurrent serveur reste réservée à
+                        // `YearRepartitionView` (promoteToCurrent).
+                        await yearStore.setViewYear(chosen.id);
                     } catch (switchErr) {
-                        console.warn('Bascule année post-login impossible, init serveur :', switchErr);
+                        console.warn('Affichage année post-login impossible, init serveur :', switchErr);
                         await yearStore.init(null).catch(() => undefined);
                     }
                 } else {
@@ -209,7 +252,7 @@ const handleLogin = async () => {
                   v-for="y in yearOptions"
                   :key="y.id"
                   :value="y.id"
-                  :label="`${y.schoolYear}${y.isCurrent ? ' (en cours)' : ''}${y.status === 'closed' ? ' — clôturée' : ''}`"
+                  :label="`${y.schoolYear}${dateCurrentSchoolYear && y.schoolYear === dateCurrentSchoolYear ? ' (en cours)' : ''}${y.status === 'closed' ? ' — clôturée' : ''}`"
                 />
                 <el-option
                   v-if="yearOptions.length === 0 && !yearsLoading"

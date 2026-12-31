@@ -62,58 +62,73 @@
           <tr :style="{ backgroundColor: options.primaryColor, color: '#fff' }">
             <th>Matière</th>
             <th class="text-center">Coef.</th>
-            <th v-for="cat in categories" :key="cat.code" class="text-center">{{ cat.name }}</th>
-            <th class="text-center">Moyenne de cours</th>
-            <th class="text-center">Moyenne de composition</th>
-            <th class="text-center">Moyenne / 20</th>
-            <th class="text-center">Note Pondérée</th>
-            <th class="text-center">Appréciation</th>
-            <th>Professeur</th>
+            <template v-if="isPrimary">
+              <th class="text-center">Note / {{ gradeBase }}<br>(Composition)</th>
+              <th class="text-center">Points</th>
+              <th class="text-center">Appréciation</th>
+            </template>
+            <template v-else>
+              <th v-for="cat in categories" :key="cat.code" class="text-center">{{ cat.name }}</th>
+              <th class="text-center">Moyenne de cours</th>
+              <th class="text-center">Moyenne de composition</th>
+              <th class="text-center">Moyenne / {{ gradeBase }}</th>
+              <th class="text-center">Note Pondérée</th>
+              <th class="text-center">Appréciation</th>
+              <th>Professeur</th>
+            </template>
           </tr>
         </thead>
         <tbody>
           <tr v-for="grade in processedGrades" :key="grade.courseId">
             <td class="course-name">{{ grade.courseName }}</td>
             <td class="text-center">{{ grade.coefficient }}</td>
-            <td v-for="cat in categories" :key="cat.code" class="text-center">
-              {{ getCategoryAverage(grade, cat.code) }}
-            </td>
-            <td class="text-center font-bold" :class="getGradeColorClass(grade.classAverage)">
-              {{ formatNumber(grade.classAverage) }}
-            </td>
-            <td class="text-center font-bold" :class="getGradeColorClass(grade.examAverage)">
-              {{ formatNumber(grade.examAverage) }}
-            </td>
-            <td class="text-center font-bold" :class="getGradeColorClass(grade.average)">
-              {{ formatNumber(grade.average) }}
-            </td>
-            <td class="text-center font-bold">
-              {{ formatNumber(grade.weightedValue) }}
-            </td>
-            <td class="text-center text-sm italic">{{ grade.appreciation || getAppreciation(grade.average) }}</td>
-            <td class="text-sm">{{ grade.professorName || '-' }}</td>
+            <template v-if="isPrimary">
+              <td class="text-center font-bold" :class="getGradeColorClass(grade.average)">{{ formatNumber(grade.average) }}</td>
+              <td class="text-center font-bold">{{ formatNumber(grade.weightedValue) }}</td>
+              <td class="text-center text-sm italic">{{ grade.appreciation }}</td>
+            </template>
+            <template v-else>
+              <td v-for="cat in categories" :key="cat.code" class="text-center">{{ getCategoryAverage(grade, cat.code) }}</td>
+              <td class="text-center font-bold" :class="getGradeColorClass(grade.classAverage)">{{ formatNumber(grade.classAverage) }}</td>
+              <td class="text-center font-bold" :class="getGradeColorClass(grade.examAverage)">{{ formatNumber(grade.examAverage) }}</td>
+              <td class="text-center font-bold" :class="getGradeColorClass(grade.average)">{{ formatNumber(grade.average) }}</td>
+              <td class="text-center font-bold">{{ formatNumber(grade.weightedValue) }}</td>
+              <td class="text-center text-sm italic">{{ grade.appreciation }}</td>
+              <td class="text-sm">{{ grade.professorName || '-' }}</td>
+            </template>
           </tr>
         </tbody>
         <tfoot>
           <tr class="total-row" :style="{ backgroundColor: options.secondaryColor + '20' }">
             <td class="font-bold">TOTAL</td>
             <td class="text-center font-bold">{{ totalCoefficients }}</td>
-            <td v-for="cat in categories" :key="cat.code"></td>
-            <td></td>
-            <td></td>
-            <td class="text-center font-bold">{{ formatNumber(totalAveragePoints) }}</td>
-            <td class="text-center font-bold">{{ formatNumber(totalWeightedPoints) }}</td>
-            <td></td>
-            <td></td>
+            <template v-if="isPrimary">
+              <td></td>
+              <td class="text-center font-bold">{{ formatNumber(totalWeightedPoints) }}</td>
+              <td></td>
+            </template>
+            <template v-else>
+              <td v-for="cat in categories" :key="cat.code"></td>
+              <td></td>
+              <td></td>
+              <td class="text-center font-bold">{{ formatNumber(totalAveragePoints) }}</td>
+              <td class="text-center font-bold">{{ formatNumber(totalWeightedPoints) }}</td>
+              <td></td>
+              <td></td>
+            </template>
           </tr>
           <tr class="average-row" :style="{ backgroundColor: options.primaryColor + '10' }">
             <td colspan="2" class="text-right font-bold text-lg" style="white-space: nowrap;">MOYENNE GÉNÉRALE</td>
-            <td v-for="cat in categories" :key="cat.code"></td>
-            <td colspan="2"></td>
-            <td colspan="2" class="text-left font-bold text-xl" :style="{ color: options.primaryColor }">
-              {{ formatNumber(generalAverage) }} / 20
-            </td>
-            <td colspan="2"></td>
+            <template v-if="isPrimary">
+              <td colspan="2" class="text-left font-bold text-xl" :style="{ color: options.primaryColor }">{{ formatNumber(generalAverage) }} / {{ gradeBase }}</td>
+              <td></td>
+            </template>
+            <template v-else>
+              <td v-for="cat in categories" :key="cat.code"></td>
+              <td colspan="2"></td>
+              <td colspan="2" class="text-left font-bold text-xl" :style="{ color: options.primaryColor }">{{ formatNumber(generalAverage) }} / {{ gradeBase }}</td>
+              <td colspan="2"></td>
+            </template>
           </tr>
         </tfoot>
       </table>
@@ -128,12 +143,17 @@
           <table class="annual-table">
             <thead>
               <tr :style="{ backgroundColor: options.secondaryColor + '20' }">
-                <th colspan="2">Blocs de Synthèse des Moyennes</th>
+                <th :colspan="isPrimary ? annualPeriodColumns.length : 2">Blocs de Synthèse des Moyennes</th>
                 <th colspan="3" :style="{ borderLeft: '3px solid ' + options.primaryColor }">Annuelle</th>
               </tr>
               <tr :style="{ backgroundColor: options.primaryColor, color: '#fff' }">
-                <th>1er SEMESTRE</th>
-                <th>2ème SEMESTRE</th>
+                <template v-if="isPrimary">
+                  <th v-for="col in annualPeriodColumns" :key="col.name">{{ col.name }}</th>
+                </template>
+                <template v-else>
+                  <th>1er SEMESTRE</th>
+                  <th>2ème SEMESTRE</th>
+                </template>
                 <th class="annual-separator">Du plus Fort</th>
                 <th>De l'Élève</th>
                 <th>Du Plus Faible</th>
@@ -141,14 +161,19 @@
             </thead>
             <tbody>
               <tr>
-                <td class="font-bold">{{ formatNumber(semester1Average) }}</td>
-                <td class="font-bold">{{ formatNumber(semester2Average) }}</td>
+                <template v-if="isPrimary">
+                  <td v-for="col in annualPeriodColumns" :key="col.name" class="font-bold">{{ col.value === -1 || col.value == null ? '-' : formatNumber(col.value) }}</td>
+                </template>
+                <template v-else>
+                  <td class="font-bold">{{ formatNumber(semester1Average) }}</td>
+                  <td class="font-bold">{{ formatNumber(semester2Average) }}</td>
+                </template>
                 <td class="font-bold annual-separator">{{ formatNumber(classHighestAnnual) }}</td>
-            <td class="font-bold annual-highlight" :style="{ color: options.primaryColor }">{{ formatNumber(computedAnnualAverage) }}</td>
-            <td class="font-bold">{{ formatNumber(classLowestAnnual) }}</td>
-          </tr>
-        </tbody>
-      </table>
+                <td class="font-bold annual-highlight" :style="{ color: options.primaryColor }">{{ formatNumber(computedAnnualAverage) }} / {{ gradeBase }}</td>
+                <td class="font-bold">{{ formatNumber(classLowestAnnual) }}</td>
+              </tr>
+            </tbody>
+          </table>
 
       <div class="annual-info-grid">
         <div class="annual-info-box" :style="{ borderColor: options.primaryColor }">
@@ -178,7 +203,7 @@
         </div>
         <div class="appreciation-box">
           <div class="appreciation-title">Appréciation Globale</div>
-          <div class="appreciation-value">{{ annualAppreciation || getAppreciation(computedAnnualAverage) }}</div>
+          <div class="appreciation-value">{{ annualAppreciation || getAppreciation(computedAnnualAverage, gradeBase, level) }}</div>
         </div>
       </div>
     </section>
@@ -215,7 +240,8 @@
 
 <script setup lang="ts">
 import { computed } from 'vue';
-import { getAppreciation, formatNumber } from '@/utils/grade';
+import { getAppreciation, formatNumber, baseForLevel, isPrimaryLevel } from '@/utils/grade';
+import { getCountryHeaderData } from '@/utils/printHeader';
 
 interface AnnualDecision {
   honors: boolean;
@@ -251,6 +277,10 @@ interface Props {
   annualAppreciation?: string;
   isFinalPeriod?: boolean;
   categories?: { code: string; name: string; isExam: boolean }[];
+  level?: string | null;
+  base?: number;
+  periodAverages?: number[];
+  periods?: string[];
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -275,35 +305,14 @@ const props = withDefaults(defineProps<Props>(), {
   decisions: undefined,
   annualAppreciation: undefined,
   isFinalPeriod: false,
-  categories: () => []
+  categories: () => [],
+  level: undefined,
+  base: undefined,
+  periodAverages: () => [],
+  periods: () => []
 });
 
-const countryHeaderMap: Record<string, { countryName: string; motto: string; ministry: string; inspection: string }> = {
-  'GIN': {
-    countryName: 'REPUBLIQUE DE GUINEE',
-    motto: 'Travail - Justice - Solidarité',
-    ministry: "MINISTERE DE L'EDUCATION NATIONALE ET DE L'ALPHABETISATION",
-    inspection: "INSPECTION REGIONALE DE L'EDUCATION"
-  },
-  'SEN': {
-    countryName: 'REPUBLIQUE DU SENEGAL',
-    motto: 'Un Peuple - Un But - Une Foi',
-    ministry: "MINISTERE DE L'EDUCATION NATIONALE ET DE L'ALPHABETISATION",
-    inspection: "INSPECTION REGIONALE DE L'EDUCATION"
-  },
-  'MAR': {
-    countryName: 'ROYAUME DU MAROC',
-    motto: 'Dieu, La Patrie, Le Roi',
-    ministry: "MINISTERE DE L'EDUCATION NATIONALE, DU PRESCOLAIRE ET DES SPORTS",
-    inspection: "DIRECTION PROVINCIALE DE L'EDUCATION"
-  },
-  'CAF': {
-    countryName: 'REPUBLIQUE CENTRAFRICAINE',
-    motto: 'Unité - Dignité - Travail',
-    ministry: "MINISTERE DE L'EDUCATION NATIONALE",
-    inspection: "INSPECTION ACADEMIQUE"
-  }
-};
+
 
 const formatBirthDay = (date: string | Date | undefined): string => {
   if (!date) return '-';
@@ -315,15 +324,10 @@ const formatBirthDay = (date: string | Date | undefined): string => {
   return `${day}/${month}/${year}`;
 };
 
-const countryData = computed(() => {
-  const code = props.schoolInfo?.country || 'SEN';
-  const data = countryHeaderMap[code] || countryHeaderMap['SEN'];
-  const town = props.schoolInfo?.town || '';
-  return {
-    ...data,
-    inspection: town ? `${data.inspection} DE ${town.toUpperCase()}` : data.inspection
-  };
-});
+const countryData = computed(() => getCountryHeaderData(props.schoolInfo?.country, props.schoolInfo?.town, props.schoolInfo));
+
+const gradeBase = computed(() => baseForLevel(props.level, props.base));
+const isPrimary = computed(() => isPrimaryLevel(props.level));
 
 const containerStyle = computed(() => ({
   fontFamily: "'Inter', sans-serif"
@@ -348,19 +352,34 @@ const computedAnnualAverage = computed(() => {
   if (props.annualAverage !== undefined && props.annualAverage !== null) {
     return props.annualAverage;
   }
+  if (isPrimary.value && props.periodAverages.length > 0) {
+    const valid = props.periodAverages.filter(a => a !== -1 && a != null);
+    if (valid.length > 0) return valid.reduce((s, v) => s + v, 0) / valid.length;
+  }
   if (props.semester1Average != null && props.semester2Average != null) {
     return (props.semester1Average + props.semester2Average) / 2;
   }
   return 0;
 });
 
-const decisionLabels: Record<string, string> = {
-  honors: 'Tableau d\'honneur',
+const annualPeriodColumns = computed(() => {
+  const p = props.periods.length > 0 ? props.periods : ['Trimestre 1', 'Trimestre 2', 'Trimestre 3'];
+  return p.map((name, idx) => ({ name, value: props.periodAverages[idx] }));
+});
+
+const decisionLabels = computed<Record<string, string>>(() => isPrimary.value ? {
+  honors: "Tableau d'honneur",
+  admitted: 'Admis(e)',
+  session: 'Session',
+  repeat: 'Ajourné(e)',
+  excluded: 'Exclusion'
+} : {
+  honors: "Tableau d'honneur",
   admitted: 'Admis(e) en classe Sup',
   session: 'Session',
   repeat: 'Redouble',
   excluded: 'Exclusion'
-};
+});
 
 const decisionState = computed(() => ({
   honors: props.decisions?.honors || false,
@@ -371,10 +390,18 @@ const decisionState = computed(() => ({
 }));
 
 const processedGrades = computed(() => {
-  return props.grades.map(g => ({
-    ...g,
-    weightedValue: g.average * (g.coefficient || 1)
-  }));
+  const base = gradeBase.value;
+  return props.grades.map(g => {
+    const note = isPrimary.value
+      ? Number((g.examAverage && g.examAverage > 0 ? g.examAverage : g.average) || 0)
+      : Number(g.average || 0);
+    return {
+      ...g,
+      average: note,
+      appreciation: g.appreciation || getAppreciation(note, base, props.level),
+      weightedValue: note * (g.coefficient || 1)
+    };
+  });
 });
 
 const totalCoefficients = computed(() => {
@@ -395,8 +422,9 @@ const generalAverage = computed(() => {
 });
 
 const getGradeColorClass = (grade: number) => {
-  if (grade < 10) return 'text-red-600';
-  if (grade >= 16) return 'text-green-600';
+  const base = gradeBase.value;
+  if (grade < 0.5 * base) return 'text-red-600';
+  if (grade >= 0.7 * base) return 'text-green-600';
   return 'text-gray-800';
 };
 

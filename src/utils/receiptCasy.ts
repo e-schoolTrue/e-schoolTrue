@@ -1,3 +1,4 @@
+import { getCountryHeaderData, getPrintAutoFitTag } from '@/utils/printHeader'
 /**
  * Maquette CASY — reçu comptabilité : types partagés + génération HTML print.
  *
@@ -72,7 +73,7 @@ export const DEFAULT_IMPUTATION_ORDER: PaymentImputationOrder = 'FIRST_FIRST'
  * Ordre pur d'imputation : réordonne `months` selon `order` sans les muter.
  *
  * - FIRST_FIRST : Oct→Juin (actuel, identité).
- * - LAST_FIRST : Juin→Oct (miroir complet).
+ * - LAST_FIRST : Juin puis Oct→Mai (dernier mois en premier, puis ordre chronologique).
  * - LAST2_THEN_FIRST : Juin, Mai puis Oct… (les 2 derniers en premier, inversés).
  * - LAST3_THEN_FIRST : Juin, Mai, Avr puis Oct… (les 3 derniers en premier, inversés).
  * @param months - liste chronologique (ex. CASY_MONTHS).
@@ -84,7 +85,10 @@ export function resolveImputationOrder(
   order: PaymentImputationOrder | unknown = DEFAULT_IMPUTATION_ORDER,
 ): string[] {
   const list = [...(months ?? [])]
-  if (order === 'LAST_FIRST') return list.reverse()
+  if (order === 'LAST_FIRST') {
+    if (!list.length) return list
+    return [...list.slice(-1), ...list.slice(0, -1)]
+  }
   if (order === 'LAST2_THEN_FIRST') {
     if (list.length <= 2) return list.reverse()
     return [...list.slice(-2).reverse(), ...list.slice(0, -2)]
@@ -199,6 +203,9 @@ export interface CasyHtmlInput {
   schoolName: string
   schoolTels: string
   schoolEmail: string
+  schoolAddress?: string
+  schoolTown?: string
+  schoolCountry?: string
   schoolYear: string
   logo?: string
   numero: string
@@ -245,6 +252,8 @@ export function monthlyHeadingFor(months: readonly string[]): string {
   const list = [...(months ?? [])]
   if (!list.length) return 'Paiement mensuel — Octobre à Juin'
   if (list[0] === 'Octobre' && list[list.length - 1] === 'Juin') return 'Paiement mensuel — Octobre à Juin'
+  // LAST_FIRST : Juin puis Oct→Mai (reçu Maths : "Juin, Octobre à Mai", Juin premier).
+  if (list[0] === 'Juin' && list[1] === 'Octobre' && list.length === 9) return 'Paiement mensuel — Juin, Octobre à Mai'
   return `Paiement mensuel — ${list.map((m) => String(m).slice(0, 3)).join(' / ')}`
 }
 
@@ -320,11 +329,11 @@ body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; font-size: 
   <div class="casy-head">
     ${d.logo ? `<img class="casy-logo" src="${esc(d.logo)}" alt="Logo école" />` : `<div class="casy-logo-ph">🏫</div>`}
     <div class="casy-school">
-      <p class="casy-rep">RÉPUBLIQUE DE GUINÉE</p>
-      <p class="casy-name">${esc(d.schoolName || 'COMPLEXE SCOLAIRE')}</p>
-      <p class="casy-dev">Travail — Justice — Solidarité</p>
+      <p class="casy-rep">${esc(getCountryHeaderData(d.schoolCountry, d.schoolTown).countryName)}</p>
+      <p class="casy-name">${esc(d.schoolName)}</p>
+      <p class="casy-dev">${esc(getCountryHeaderData(d.schoolCountry, d.schoolTown).motto)}</p>
+      <p class="casy-dev">${esc([d.schoolAddress, d.schoolTown].filter(Boolean).join(', '))}</p>
     </div>
-    ${d.logo ? `<img class="casy-logo" src="${esc(d.logo)}" alt="" aria-hidden="true" />` : `<div class="casy-logo-ph">🏫</div>`}
     <div class="casy-photo">${d.photo ? `<img src="${esc(d.photo)}" alt="Photo élève" />` : 'PHOTO'}</div>
   </div>
   <div class="casy-band"><span>Année scolaire : ${esc(d.schoolYear)} &nbsp;•&nbsp; Tél : ${esc(d.schoolTels)} &nbsp;•&nbsp; Email : ${esc(d.schoolEmail)}</span><span class="right">Montant du jour : ${esc(d.montantJour)}</span></div>
@@ -359,6 +368,7 @@ body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; font-size: 
   <div class="casy-emo">Via application E-School — Document généré le ${esc(d.dateJJMMAAAA)} — Reçu original, toute reproduction doit être signalée.</div>
 </div>
 <button class="no-print" onclick="window.print()" style="margin:12px auto;display:block;background:#c00000;color:#fff;border:none;border-radius:4px;padding:8px 18px;font-weight:700;cursor:pointer">🖨️ Imprimer ce reçu</button>
+${getPrintAutoFitTag()}
 </body>
 </html>`
 }

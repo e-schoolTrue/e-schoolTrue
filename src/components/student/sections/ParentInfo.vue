@@ -104,7 +104,12 @@ watch(
   () => props.formData.parentId,
   (v) => {
     linkedParentId.value = typeof v === 'number' ? (v as number) : null;
-    if (v == null) linkedUsage.value = null;
+    if (v == null) {
+      linkedUsage.value = null;
+      // Reset externe (ex. resetForSibling après inscription d'un 1er enfant) :
+      // vide la recherche pour que le 2e enfant puisse relancer le même téléphone.
+      searchQuery.value = '';
+    }
   },
 );
 

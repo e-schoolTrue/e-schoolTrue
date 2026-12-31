@@ -1,4 +1,5 @@
 import { computed, ref } from 'vue'
+import { getCountryHeaderData } from '@/utils/printHeader'
 import { ElMessage } from 'element-plus'
 import { jsPDF } from 'jspdf'
 import { amountInWordsFR } from '@/utils/amountInWordsFR'
@@ -23,7 +24,12 @@ import {
   type CasyTotaux,
   type PaymentImputationOrder,
 } from '@/utils/receiptCasy'
-import { normalizeImputationOrder } from '@/composables/useImputationOrder'
+import { normalizeGradeId, normalizeImputationOrder } from '@/composables/useImputationOrder'
+import { useYearStore } from '@/stores/yearStore'
+
+function scopedYear(): string | undefined {
+  try { return useYearStore().currentSchoolYear || undefined } catch { return undefined }
+}
 
 export interface ReceiptMonthlyRow extends CasyMonthlyRow {}
 export interface ReceiptTrancheRow extends CasyTrancheRow {}
@@ -68,6 +74,8 @@ export interface ReceiptData {
   cachet?: string
   /** Ordre d'imputation figé au paiement si présent, sinon live (défaut FIRST_FIRST). */
   imputationOrder?: PaymentImputationOrder
+  /** Classe de l'élève (backend `receiptGet`) — sert au repli live, jamais affichée telle quelle. */
+  gradeId?: number
 }
 
 /** Libellés Guinée partagés écran + PDF. */
@@ -126,7 +134,7 @@ export function useReceipt(receiptId: string | number) {
   const loading = ref(false)
   const error = ref<string | null>(null)
   const { currencyCode } = useCurrency()
-  const school = ref<{ name: string; address: string; phone: string; email: string; logo?: string; schoolYear?: string }>({
+  const school = ref<{ name: string; address: string; town?: string; country?: string; phone: string; email: string; logo?: string; schoolYear?: string }>({
     name: '',
     address: '',
     phone: '',
@@ -151,6 +159,8 @@ export function useReceipt(receiptId: string | number) {
       school.value = {
         name: String((s.name as string) ?? ''),
         address: String((s.address as string) ?? ''),
+        town: String((s.town as string) ?? ''),
+        country: String((s.country as string) ?? 'GIN'),
         phone: String((s.phone as string) ?? ''),
         email: String((s.email as string) ?? ''),
         schoolYear: year,
@@ -167,27 +177,48 @@ export function useReceipt(receiptId: string | number) {
       const r = await strictInvoke<Partial<ReceiptData>>('comptabilite:receipt:get', receiptId)
       if (!r || !Object.keys(r).length) throw new Error(`Reçu ${String(receiptId)} introuvable (réponse vide — aucun mock)`)
       const txn = (r.transactionRef ?? r.reference ?? '') as string
-      const frozen = normalizeImputationOrder(
-        (r as Record<string, unknown>).imputationOrder
-          ?? (r as Record<string, unknown>).paymentImputationOrder,
-      )
-      const hasFrozen = (r as Record<string, unknown>).imputationOrder != null
-        || (r as Record<string, unknown>).paymentImputationOrder != null
+      const raw = r as Record<string, unknown>
+      const rawOrder = raw.imputationOrder ?? raw.paymentImputationOrder
+      const frozen = normalizeImputationOrder(rawOrder)
+      // Chaîne vide = pas de figé (vieilles lignes `""`) → repli live par classe.
+      const hasFrozen = rawOrder != null && String(rawOrder).trim() !== ''
+      // Repli live SCOPÉ CLASSE + ANNÉE du paiement (pas défaut global) :
+      // `receiptGet` fournit toujours `gradeId` + `schoolYear` (+ `studentId`) ;
+      // l'année = celle du reçu, sinon celle de l'école. Option A : NULL → live.
+      // gradeId string/number toléré via normalizeGradeId (évite Number("")===0).
+      const receiptGradeId = (raw.gradeId ?? raw.grade_id) as unknown
+      const receiptYear = String((r.schoolYear as string) ?? '').trim() || year
+      if (normalizeGradeId(receiptGradeId) == null && !hasFrozen && import.meta.env.DEV) {
+        console.warn(`[receipt] gradeId absent du reçu ${String(receiptId)} → live défaut (année ${receiptYear || '?'})`)
+      }
+      // Toujours appelé AVEC (gradeId, schoolYear) — jamais sans args.
+      const liveOrder = hasFrozen ? frozen : await resolveLiveImputationOrder(receiptGradeId, receiptYear || undefined)
+      if (import.meta.env.DEV) {
+        // Trace reproduction SM (R-2026-0001 / student 928) : gradeId + année du reçu,
+        // retour live, figé ou non, ordre final posé sur le reçu.
+        console.info(
+          `[receipt] ${String(receiptId)} gradeId=${String(receiptGradeId ?? '?')} schoolYear=${receiptYear || '?'}`
+          + ` rawOrder=${String(rawOrder ?? '∅')} hasFrozen=${hasFrozen} liveOrder=${liveOrder}`,
+        )
+      }
       const base: ReceiptData = {
         ...(r as ReceiptData),
         transactionRef: txn || undefined,
         recuDe: (r.recuDe ?? r.payeur ?? r.eleve ?? '') as string,
         pourLeCompteDe: (r.pourLeCompteDe ?? r.eleve ?? '') as string,
         schoolYear: (r.schoolYear ?? year ?? '') as string,
-        imputationOrder: hasFrozen ? frozen : await resolveLiveImputationOrder(),
+        imputationOrder: liveOrder,
       }
+      // Mémorise le contexte live pour enrichCasy (même gradeId/année, sans 2e IPC divergent).
+      ;(base as unknown as { __liveGradeId?: unknown; __liveYear?: string }).__liveGradeId = receiptGradeId
+      ;(base as unknown as { __liveYear?: string }).__liveYear = receiptYear || undefined
       base.montantJour = Number(base.montant ?? 0)
       base.barcodeValue = String(base.numero ?? base.id ?? '')
       base.ecoleTels = school.value.phone || '—'
       base.ecoleEmail = school.value.email || '—'
       receipt.value = base
       // Enrichissement CASY — best effort, jamais bloquant.
-      await enrichCasy(base).catch(() => undefined)
+      await enrichCasy(base, hasFrozen).catch(() => undefined)
       receipt.value = { ...base }
       montantLettres.value = amountInWordsFR(receipt.value.montant, currencyCode.value)
     } catch (err) {
@@ -204,20 +235,46 @@ export function useReceipt(receiptId: string | number) {
   /**
    * Ordre live depuis les configs (défaut FIRST_FIRST). Best effort.
    * Le snapshot figé au paiement reste prioritaire (voir `load`).
+   * @param gradeId - id classe élève (prioritaire), sinon config défaut.
+   * @param schoolYear - année du reçu/paiement ; sans elle le backend
+   *   résout l'année courante (reçus d'années passées → ordre du mauvais millésime).
    */
-  async function resolveLiveImputationOrder(gradeId?: unknown): Promise<PaymentImputationOrder> {
+  async function resolveLiveImputationOrder(gradeId?: unknown, schoolYear?: unknown): Promise<PaymentImputationOrder> {
+    const syStr = typeof schoolYear === 'string' ? schoolYear.trim() : ''
+    const sy = syStr !== '' ? { schoolYear: syStr } : {}
+    if (!syStr && import.meta.env.DEV) {
+      console.warn('[receipt] resolveLive sans schoolYear → année courante backend (reçus passés = mauvais millésime possible)')
+    }
     try {
       const all = await safeInvoke<Array<{
         gradeId?: unknown; isDefault?: boolean
         monthlyConfig?: { paymentImputationOrder?: unknown }
-      }>>('payment:getCustomConfigs', [], {})
+      }>>('payment:getCustomConfigs', [], sy)
       const list = Array.isArray(all) ? all : []
-      const mine = gradeId != null
-        ? list.find((c) => Number(c?.gradeId) === Number(gradeId))
+      if (!list.length) {
+        // Échec silencieux safeInvoke (fallback []) ou année sans config :
+        // repli explicite FIRST_FIRST AVEC log — jamais silencieux.
+        console.warn(
+          `[receipt] getCustomConfigs vide (gradeId=${String(gradeId ?? '?')}, schoolYear=${syStr || '?'}`
+          + `) → repli explicite ${DEFAULT_IMPUTATION_ORDER}`,
+        )
+        return DEFAULT_IMPUTATION_ORDER
+      }
+      const gid = normalizeGradeId(gradeId)
+      const mine = gid != null
+        ? list.find((c) => normalizeGradeId(c?.gradeId) === gid)
         : undefined
       const picked = mine ?? list.find((c) => c?.isDefault) ?? list[0]
-      return normalizeImputationOrder(picked?.monthlyConfig?.paymentImputationOrder)
-    } catch {
+      const order = normalizeImputationOrder(picked?.monthlyConfig?.paymentImputationOrder)
+      if (!mine && import.meta.env.DEV) {
+        console.warn(
+          `[receipt] aucune config gradeId=${gid ?? '?'} en ${syStr || '?'} → défaut/isDefault (${order})`,
+        )
+      }
+      return order
+    } catch (err) {
+      // Pas de fallback silencieux : log explicite + défaut annuel documenté.
+      console.warn(`[receipt] resolveLive échec (gradeId=${String(gradeId ?? '?')}, schoolYear=${syStr || '?'}) → ${DEFAULT_IMPUTATION_ORDER}`, err)
       return DEFAULT_IMPUTATION_ORDER
     }
   }
@@ -225,20 +282,23 @@ export function useReceipt(receiptId: string | number) {
   /**
    * Enrichit un reçu avec la fiche élève + situation financière.
    * Exporte pour réutilisation (`PaymentManagementView`, `StudentPaymentView`).
+   * @param hasFrozen - true si `base.imputationOrder` est figé au paiement : ne jamais l'écraser par le live.
    */
-  async function enrichCasy(base: ReceiptData): Promise<void> {
+  async function enrichCasy(base: ReceiptData, hasFrozen = false): Promise<void> {
     // 1. Retrouver l'élève (studentId direct, sinon recherche par matricule).
     let studentId: number | null = null
     const rawId = (base as unknown as { studentId?: unknown; student?: { id?: unknown } }).studentId
       ?? (base as unknown as { student?: { id?: unknown } }).student?.id
     if (rawId != null && Number.isFinite(Number(rawId))) studentId = Number(rawId)
     let row: Record<string, unknown> | null = null
+    // Année du reçu (jamais l'année courante du store pour un millésime passé).
+    const receiptSY = String(base.schoolYear ?? '').trim() || scopedYear() || undefined
     if (studentId == null && base.matricule) {
       try {
         const found = await safeInvoke<{ students?: Array<Record<string, unknown>> } | Array<Record<string, unknown>>>(
           'student:all',
           { students: [] },
-          { page: 1, pageSize: 5, filters: { studentFullName: String(base.matricule) } },
+          { page: 1, pageSize: 5, filters: { studentFullName: String(base.matricule), ...(receiptSY ? { schoolYear: receiptSY } : {}) } },
         )
         const list = Array.isArray(found) ? found : Array.isArray(found?.students) ? found.students : []
         row = list.find((x) => String((x as Record<string, unknown>).matricule ?? '') === String(base.matricule))
@@ -279,14 +339,15 @@ export function useReceipt(receiptId: string | number) {
         } catch { /* photo optionnelle */ }
       }
     }
-    // 3. Situation financière (mensuel, tranches, totaux, annuel, prochain paiement).
+    // 3. Situation financière (mensuel, tranches, totaux, annuel, prochain paiement) — scopé année DU REÇU.
     if (studentId != null) {
       try {
+        const payArg = receiptSY ? { studentId: Number(studentId), schoolYear: receiptSY } : Number(studentId)
         const data = await safeInvoke<{
           inscriptionFeeDue?: number; tuitionFeeDue?: number; adjustedTuitionFee?: number
           scholarshipAmount?: number; totalDue?: number; totalPaid?: number; totalRemaining?: number
           paidTuition?: number; paidInscriptionFee?: number
-        } | null>('payment:getByStudent', null, Number(studentId))
+        } | null>('payment:getByStudent', null, payArg)
         if (data) {
           const inscription = Number(data.inscriptionFeeDue ?? 0)
           const coutAnnuel = Number(data.tuitionFeeDue ?? 0)
@@ -297,12 +358,23 @@ export function useReceipt(receiptId: string | number) {
           const paidTuition = Number(data.paidTuition ?? Math.max(0, totalPaye - Number(data.paidInscriptionFee ?? 0)))
           base.annuel = coutAnnuel
           base.totaux = { inscription, coutAnnuel, rabais, net, totalPaye, solde }
-          // Ordre live si aucun snapshot figé (grade élève → défaut).
-          if (!base.imputationOrder || base.imputationOrder === DEFAULT_IMPUTATION_ORDER) {
-            const gid = (details?.grade as { id?: number } | undefined)?.id
+          // Ordre live seulement si aucun snapshot figé (grade élève → défaut),
+          // scopé année du reçu (pas année courante) pour les millésimes passés.
+          // Ne jamais écraser un FIRST_FIRST figé par le live.
+          // Évite le double IPC divergent : réutilise le live déjà résolu dans `load`
+          // (même gradeId/année) sauf si la fiche élève révèle un autre grade.
+          if (!hasFrozen) {
+            const gradeObj = details?.grade as { id?: unknown } | undefined
+            const gid = gradeObj?.id
               ?? (details as Record<string, unknown> | null)?.gradeId
-            const live = await resolveLiveImputationOrder(gid)
-            if (live !== DEFAULT_IMPUTATION_ORDER || !base.imputationOrder) base.imputationOrder = live
+              ?? (details as Record<string, unknown> | null)?.grade_id
+              ?? (base as unknown as { gradeId?: unknown }).gradeId
+            const liveCtx = base as unknown as { __liveGradeId?: unknown; __liveYear?: string }
+            const sameGrade = normalizeGradeId(gid) === normalizeGradeId(liveCtx.__liveGradeId ?? (base as unknown as { gradeId?: unknown }).gradeId)
+            const sameYear = String(liveCtx.__liveYear ?? '') === String(base.schoolYear ?? '')
+            if (!(sameGrade && sameYear && base.imputationOrder)) {
+              base.imputationOrder = await resolveLiveImputationOrder(gid ?? liveCtx.__liveGradeId, base.schoolYear || receiptSY)
+            }
           }
           const order = normalizeImputationOrder(base.imputationOrder)
           base.imputationOrder = order
@@ -351,6 +423,9 @@ export function useReceipt(receiptId: string | number) {
       schoolName: school.value.name,
       schoolTels: school.value.phone,
       schoolEmail: school.value.email,
+      schoolAddress: school.value.address,
+      schoolTown: school.value.town,
+      schoolCountry: school.value.country,
       schoolYear: receipt.value.schoolYear || school.value.schoolYear || '',
       logo: school.value.logo,
     })
@@ -358,7 +433,7 @@ export function useReceipt(receiptId: string | number) {
 
   function toCasyHtmlInput(
     r: ReceiptData,
-    s: { schoolName: string; schoolTels: string; schoolEmail: string; schoolYear: string; logo?: string },
+    s: { schoolName: string; schoolTels: string; schoolEmail: string; schoolAddress?: string; schoolTown?: string; schoolCountry?: string; schoolYear: string; logo?: string },
   ): CasyHtmlInput {
     const fmt = (n: unknown): string => {
       try {
@@ -373,9 +448,12 @@ export function useReceipt(receiptId: string | number) {
     const tranches = r.tranches?.length ? r.tranches : buildCasyTranchesFallback(Number(r.annuel ?? 0), 0)
     const totaux = r.totaux ?? { inscription: 0, coutAnnuel: 0, rabais: 0, net: Number(r.montant ?? 0), totalPaye: Number(r.montant ?? 0), solde: 0 }
     return {
-      schoolName: s.schoolName || 'COMPLEXE SCOLAIRE',
+      schoolName: s.schoolName || '',
       schoolTels: s.schoolTels || '—',
       schoolEmail: s.schoolEmail || '—',
+      schoolAddress: s.schoolAddress || '',
+      schoolTown: s.schoolTown || '',
+      schoolCountry: s.schoolCountry || 'GIN',
       schoolYear: s.schoolYear || '—',
       logo: s.logo,
       numero: String(r.numero ?? '—'),
@@ -466,18 +544,25 @@ export function useReceipt(receiptId: string | number) {
       else doc.text(t, 12, y, { maxWidth: opts?.maxWidth ?? 186 })
       y += opts?.size && opts.size >= 11 ? 5 : 4
     }
-    line('RÉPUBLIQUE DE GUINÉE', { bold: true, center: true, size: 9 })
-    line(String(school.value.name || 'COMPLEXE SCOLAIRE'), { bold: true, center: true, size: 11 })
-    line('Travail — Justice — Solidarité', { center: true, size: 7.5 })
+    const pdfHead = getCountryHeaderData(school.value.country, school.value.town)
+    line(pdfHead.countryName, { bold: true, center: true, size: 9 })
+    line(String(school.value.name || ''), { bold: true, center: true, size: 11 })
+    line(pdfHead.motto, { center: true, size: 7.5 })
+    line(pdfHead.ministry + ' — ' + pdfHead.inspection, { center: true, size: 7 })
+    line([school.value.address, school.value.town].filter(Boolean).join(', '), { center: true, size: 7.5 })
     line(`Année scolaire : ${c.schoolYear} — Tél : ${c.schoolTels} — Email : ${c.schoolEmail}`, { center: true, size: 7.5 })
     line(`Reçu N° ${c.numero} (ORIGINAL) — Réf. ${c.maskedRef} — Date : ${c.dateJJMMAAAA}`, { bold: true, size: 8.5 })
     line(`Matricule : ${c.matricule} — ${c.prenomsNom} — Sexe : ${c.sexe} — Tél : ${c.telephone} — Classe : ${c.classe}`, { size: 8 })
     line(`Motif : ${c.motif} — Mode : ${c.mode} — Montant (${currencyCode.value}) : ${c.montantDigits}`, { bold: true, size: 9 })
     line(`En lettres : ${c.montantLettres}`, { size: 8, maxWidth: 186 })
+    // PDF utilise le même orderNorm live que l'écran : LAST_FIRST → Juin premier (Juin, Oct→Mai).
+    const orderNormPdf = normalizeImputationOrder(r.imputationOrder)
     const orderLabel = c.monthly.map((m) => m.mois.slice(0, 3)).join('/')
-    const imputationTag = normalizeImputationOrder(r.imputationOrder) === 'FIRST_FIRST'
+    const imputationTag = orderNormPdf === 'FIRST_FIRST'
       ? 'Paiement mensuel (Oct→Juin) :'
-      : `Paiement mensuel (${orderLabel}) :`
+      : orderNormPdf === 'LAST_FIRST'
+        ? 'Paiement mensuel (Juin, Oct→Mai) :'
+        : `Paiement mensuel (${orderLabel}) :`
     line(imputationTag, { bold: true, size: 8.5 })
     for (let i = 0; i < c.monthly.length; i += 3) {
       const chunk = c.monthly.slice(i, i + 3)
@@ -516,5 +601,5 @@ export function useReceipt(receiptId: string | number) {
     ElMessage.success('Reçu envoyé avec succès')
   }
 
-  return { loading, error, school, receipt, montantLettres, load, printReceipt, printCasyWindow, casyInput, toCasyHtmlInput, exportPdf, sendReceipt }
+  return { loading, error, school, receipt, montantLettres, load, printReceipt, printCasyWindow, casyInput, toCasyHtmlInput, exportPdf, sendReceipt, resolveLiveImputationOrder, enrichCasy }
 }

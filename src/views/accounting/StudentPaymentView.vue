@@ -113,6 +113,15 @@
           </el-table-column>
           <el-table-column prop="recu" label="Reçu" width="130" />
           <el-table-column prop="caissier" label="Caissier" width="130" />
+          <el-table-column label="Actions" width="190" fixed="right" align="center">
+            <template #default="{ row }">
+              <el-button-group>
+                <el-button type="warning" circle size="small" :icon="Edit" title="Modifier" @click.stop="editHistoryPayment(row)" />
+                <el-button type="danger" circle size="small" :icon="Delete" title="Annuler" @click.stop="cancelHistoryPayment(row)" />
+                <el-button type="success" circle size="small" :icon="Refresh" title="Restaurer (lève l'annulation)" @click.stop="restoreHistoryPayment(row)" />
+              </el-button-group>
+            </template>
+          </el-table-column>
         </el-table>
       </el-card>
     </div>
@@ -168,27 +177,43 @@
           </el-col>
         </el-row>
         <p class="pay-words">En lettres : <em>{{ amountInWords(montantAPayer) }}</em></p>
+        <p v-if="isOverpay" class="pay-overpay">Dépassement refusé : reste {{ formatMoney(totalReste) }} — réduisez le montant.</p>
         <div class="pay-actions">
-          <el-button type="warning" :loading="paying" :disabled="paying || montantAPayer <= 0" @click="encaisser">Encaisser</el-button>
+          <el-button type="warning" :loading="paying" :disabled="paying || montantAPayer <= 0 || isOverpay" @click="encaisser">Encaisser</el-button>
           <el-button :disabled="!lastReceiptId" @click="printLastReceipt">Imprimer</el-button>
           <el-button type="danger" :disabled="!lastReceiptId" @click="pdfLastReceipt">PDF</el-button>
           <el-button type="success" :disabled="!lastReceiptId" @click="sendLastReceipt">Envoyer</el-button>
         </div>
       </el-form>
     </el-card>
+
+    <!-- MODIFIER UI : dialogue réutilisé en mode édition (props.payment → channel payment:update). -->
+    <payment-dialog
+      v-model:visible="paymentDialogVisible"
+      :student="selected"
+      :config="null"
+      :payment="selectedPayment"
+      @payment-added="handlePaymentEdited"
+    />
   </div>
 </template>
 
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { ElMessage } from 'element-plus'
-import { Search } from '@element-plus/icons-vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { Search, Edit, Delete, Refresh } from '@element-plus/icons-vue'
 import { strictInvoke } from '@/utils/ipc'
 import { useCurrency } from '@/composables/useCurrency'
 import { labelModeGuinee, useReceipt } from '@/composables/useReceipt'
 import { buildCasyReceiptHtml, openCasyPrintWindow } from '@/utils/receiptCasy'
 import { ensureUnlock, isAccountingLockError, isNoSecretError, mapAccountingError, openGuardedForm } from '@/composables/useAccountingGuard'
 import { useRouter } from 'vue-router'
+import PaymentDialog from '@/components/payment/PaymentDialog.vue'
+import { useYearStore } from '@/stores/yearStore'
+
+function scopedYear(): string | undefined {
+  try { return useYearStore().currentSchoolYear || undefined } catch { return undefined }
+}
 
 const router = useRouter()
 
@@ -222,6 +247,11 @@ interface HistoryRow {
   recu: string
   caissier: string
   id: number | string
+  /** Champs backend exacts (non traduits) — seule source pour l'édition, jamais devinés. */
+  paymentType: string
+  paymentMethod: string
+  comment?: string
+  deleted_at?: unknown
 }
 
 const { formatMoney, amountInWords, currencyCode } = useCurrency()
@@ -253,6 +283,9 @@ const paying = ref(false)
 const lastReceiptId = ref<string | number | null>(null)
 
 const montantAPayer = computed(() => Math.max(0, Number(form.value.montant ?? 0) - Number(form.value.remise ?? 0)))
+// GARDE ANTI-DEPASSEMENT UX (identique backend OVERPAYMENT) : total des restes de la situation.
+const totalReste = computed(() => situationRows.value.reduce((s, r) => s + Math.max(0, Number(r.reste ?? 0)), 0))
+const isOverpay = computed(() => montantAPayer.value > totalReste.value && totalReste.value >= 0 && situationRows.value.length > 0)
 const photoUrl = computed(() => selected.value?.photo?.url ?? selected.value?.photo?.path ?? '')
 const initials = computed(() => `${selected.value?.firstname?.[0] ?? ''}${selected.value?.lastname?.[0] ?? ''}`.toUpperCase())
 const parentName = computed(() => selected.value?.parentName ?? '—')
@@ -316,13 +349,14 @@ async function searchStudents(): Promise<void> {
   searchError.value = null
   try {
     const q = search.value.trim()
+    const sy = scopedYear()
     const raw = await strictInvoke<{ students?: StudentRow[] } | StudentRow[]>('student:all', {
       page: 1, pageSize: 20,
-      filters: { studentFullName: q },
+      filters: { studentFullName: q, ...(sy ? { schoolYear: sy } : {}) },
     })
     const list: StudentRow[] = Array.isArray(raw) ? raw : Array.isArray((raw as { students?: StudentRow[] })?.students) ? (raw as { students: StudentRow[] }).students : []
-    const ql = q.toLowerCase()
-    students.value = q ? list.filter((s) => `${s.firstname} ${s.lastname} ${s.matricule} ${s.famillyPhone ?? ''} ${s.personalPhone ?? ''}`.toLowerCase().includes(ql)) : list
+    // Recherche téléphone/matricule/nom côté serveur (plus de filtre client sur 20 résultats).
+    students.value = list
     searched.value = true
     if (!students.value.length) searchError.value = null
   } catch (err) {
@@ -361,10 +395,12 @@ async function loadSituation(studentId: number): Promise<void> {
   situationLoading.value = true
   situationError.value = null
   try {
+    const sy = scopedYear()
+    const arg = sy ? { studentId, schoolYear: sy } : studentId
     const data = await strictInvoke<{
       tuitionFeeDue?: number; inscriptionFeeDue?: number; totalDue?: number
       totalPaid?: number; totalRemaining?: number; payments?: Array<{ paymentType?: string; amount?: number }>
-    }>('payment:getByStudent', studentId)
+    }>('payment:getByStudent', arg)
     const totalDu = Number(data?.totalDue ?? (Number(data?.tuitionFeeDue ?? 0) + Number(data?.inscriptionFeeDue ?? 0)))
     const totalPaye = Number(data?.totalPaid ?? 0)
     const totalReste = Number(data?.totalRemaining ?? Math.max(0, totalDu - totalPaye))
@@ -397,9 +433,11 @@ async function loadHistory(studentId: number): Promise<void> {
   historyLoading.value = true
   historyError.value = null
   try {
+    const sy = scopedYear()
+    const arg = sy ? { studentId, schoolYear: sy } : studentId
     const data = await strictInvoke<{
-      payments?: Array<{ id?: number; created_at?: string; createdAt?: string; paymentType?: string; type?: string; amount?: number; paymentMethod?: string; receiptNumber?: string; caissier?: string; actor?: string }>
-    }>('payment:getByStudent', studentId)
+      payments?: Array<{ id?: number; created_at?: string; createdAt?: string; paymentType?: string; type?: string; amount?: number; paymentMethod?: string; receiptNumber?: string; caissier?: string; actor?: string; comment?: string; deleted_at?: unknown; deletedAt?: unknown }>
+    }>('payment:getByStudent', arg)
     const pays = Array.isArray(data?.payments) ? data.payments : []
     historyRows.value = pays.map((p) => ({
       id: Number(p.id ?? 0),
@@ -409,6 +447,11 @@ async function loadHistory(studentId: number): Promise<void> {
       mode: labelMode(p.paymentMethod),
       recu: String(p.receiptNumber ?? `R-${p.id ?? '—'}`),
       caissier: String(p.caissier ?? p.actor ?? '—'),
+      // Champs exacts pour l'édition (pas de défaut silencieux — vide si absent).
+      paymentType: String(p.paymentType ?? p.type ?? ''),
+      paymentMethod: String(p.paymentMethod ?? ''),
+      comment: String(p.comment ?? ''),
+      deleted_at: (p.deleted_at ?? (p as { deletedAt?: unknown }).deletedAt) as unknown,
     }))
   } catch (err) {
     historyRows.value = []
@@ -424,6 +467,11 @@ async function encaisser(): Promise<void> {
   if (!selected.value || paying.value) return
   if (montantAPayer.value <= 0) {
     ElMessage.warning('Montant à payer invalide')
+    return
+  }
+  // GARDE ANTI-DEPASSEMENT UX (identique backend OVERPAYMENT) : refuse avant tout IPC.
+  if (situationRows.value.length > 0 && montantAPayer.value > totalReste.value) {
+    ElMessage.error(`Dépassement refusé : reste ${totalReste.value}`)
     return
   }
   paying.value = true
@@ -450,11 +498,16 @@ async function encaisser(): Promise<void> {
     if (form.value.date) extraBits.push(`[Date saisie: ${form.value.date}]`)
     const enrichedObservation = [form.value.observation?.trim(), ...extraBits].filter(Boolean).join(' | ') || undefined
     // Fige l'ordre d'imputation au paiement (grade élève → défaut, best effort).
+    // grade?.id prioritaire, replis gradeId/grade_id (parité PaymentForm + useReceipt).
     const { fetchLiveImputationOrder, formatImputationTag } = await import('@/composables/useImputationOrder')
-    const frozenOrder = await fetchLiveImputationOrder(selected.value?.grade?.id).catch(() => 'FIRST_FIRST' as const)
+    const sel = selected.value as unknown as Record<string, unknown> | null
+    const gradeObj = sel?.grade as { id?: unknown } | undefined
+    const studentGradeId = gradeObj?.id ?? sel?.gradeId ?? sel?.grade_id
+    const frozenOrder = await fetchLiveImputationOrder(studentGradeId, scopedYear()).catch(() => 'FIRST_FIRST' as const)
     const commentWithOrder = [enrichedObservation, formatImputationTag(frozenOrder)].filter(Boolean).join(' | ') || undefined
     const payload = {
       studentId: selected.value.id,
+      gradeId: Number(studentGradeId) || undefined,
       amount: montantAPayer.value,
       paymentType: form.value.nature,
       paymentMethod: form.value.mode,
@@ -541,6 +594,165 @@ async function pdfLastReceipt(): Promise<void> {
   }
 }
 
+const paymentDialogVisible = ref(false)
+const selectedPayment = ref<{ id: number; amount: number; paymentType: string; paymentMethod: string; comment?: string; studentId: number } | null>(null)
+
+// MODIFIER UI : Edit → openGuardedForm fresh<60s (force+frais) + selectedPayment + dialog.
+// Mappe les champs backend EXACTS (paymentType/paymentMethod stockés bruts dans HistoryRow) :
+// jamais de défaut silencieux tuition/cash — si absent, on bloque avec un message explicite.
+async function editHistoryPayment(row: HistoryRow): Promise<void> {
+  let opened = false
+  try {
+    opened = await openGuardedForm(async () => undefined)
+  } catch (err) {
+    if (isNoSecretError(err)) {
+      ElMessage.warning(mapAccountingError(err))
+      void router.push('/comptabilite/setup')
+    }
+    return
+  }
+  if (!opened) return
+  try {
+    await ensureUnlock({ force: true, fresh: true })
+  } catch (guardErr) {
+    if (isNoSecretError(guardErr)) {
+      ElMessage.warning(mapAccountingError(guardErr))
+      void router.push('/comptabilite/setup')
+    } else if (isAccountingLockError(guardErr)) {
+      ElMessage.warning(mapAccountingError(guardErr))
+    }
+    return
+  }
+  selectedPayment.value = {
+    id: Number(row.id),
+    amount: Number(row.montant ?? 0),
+    paymentType: String(row.paymentType ?? ''),
+    paymentMethod: String(row.paymentMethod ?? ''),
+    comment: String((row as { comment?: unknown }).comment ?? ''),
+    studentId: Number(selected.value?.id ?? 0),
+  }
+  if (!selectedPayment.value.paymentType || !selectedPayment.value.paymentMethod) {
+    ElMessage.error('Paiement sans nature/mode backend — édition impossible sans deviner (données incomplètes)')
+    selectedPayment.value = null
+    return
+  }
+  paymentDialogVisible.value = true
+}
+
+async function handlePaymentEdited(): Promise<void> {
+  paymentDialogVisible.value = false
+  selectedPayment.value = null
+  if (selected.value) await Promise.all([loadSituation(selected.value.id), loadHistory(selected.value.id)])
+}
+
+// ANNULER UI : prompt motif optionnel + strictInvoke payment:cancel {id, motif, idempotencyKey}.
+// Traçabilité backend : comment taggé [Annulé: motif].
+async function cancelHistoryPayment(row: HistoryRow): Promise<void> {
+  let opened = false
+  try {
+    opened = await openGuardedForm(async () => undefined)
+  } catch (err) {
+    if (isNoSecretError(err)) {
+      ElMessage.warning(mapAccountingError(err))
+      void router.push('/comptabilite/setup')
+    }
+    return
+  }
+  if (!opened) return
+  let motif = ''
+  try {
+    const res = await ElMessageBox.prompt(
+      `Annuler le paiement de ${formatMoney(Number(row.montant ?? 0))} (${row.recu}) ? Motif optionnel — tracé [Annulé: motif]. Action irréversible côté caisse (contre-écriture).`,
+      'Annuler le paiement',
+      { inputPlaceholder: 'Motif (optionnel) — ex : erreur de saisie, doublon…', confirmButtonText: 'Oui, annuler', cancelButtonText: 'Retour', type: 'warning' },
+    )
+    motif = String((res as { value?: unknown })?.value ?? '').trim().slice(0, 200)
+  } catch { return }
+  try {
+    await ensureUnlock({ force: true, fresh: true })
+  } catch (guardErr) {
+    if (isNoSecretError(guardErr)) {
+      ElMessage.warning(mapAccountingError(guardErr))
+      void router.push('/comptabilite/setup')
+    } else if (isAccountingLockError(guardErr)) {
+      ElMessage.warning(mapAccountingError(guardErr))
+    }
+    return
+  }
+  const payloadWithKey = { id: row.id, motif, idempotencyKey: uuidv4() }
+  try {
+    await strictInvoke('payment:cancel', payloadWithKey)
+  } catch (ipcErr) {
+    if (!isAccountingLockError(ipcErr)) {
+      ElMessage.error(ipcErr instanceof Error ? ipcErr.message : 'Annulation impossible')
+      return
+    }
+    try {
+      await ensureUnlock({ force: true, fresh: true })
+      await strictInvoke('payment:cancel', payloadWithKey)
+    } catch (retryErr) {
+      ElMessage.error(retryErr instanceof Error ? retryErr.message : 'Annulation impossible')
+      return
+    }
+  }
+  ElMessage.success('Paiement annulé avec succès')
+  if (selected.value) await Promise.all([loadSituation(selected.value.id), loadHistory(selected.value.id)])
+}
+
+// RESTAURER UI : payment:restore (lève le soft-delete + contre-écriture IN, ensureUnlock + confirm).
+// La liste payment:getByStudent exclut les annulés (deleted_at filtré backend) : le bouton est
+// exposé pour les lignes annulées quand elles sont visibles (withDeleted futur) et reste
+// idempotent ("déjà actif" si rien à restaurer).
+async function restoreHistoryPayment(row: HistoryRow): Promise<void> {
+  let opened = false
+  try {
+    opened = await openGuardedForm(async () => undefined)
+  } catch (err) {
+    if (isNoSecretError(err)) {
+      ElMessage.warning(mapAccountingError(err))
+      void router.push('/comptabilite/setup')
+    }
+    return
+  }
+  if (!opened) return
+  try {
+    await ElMessageBox.confirm(
+      `Restaurer le paiement de ${formatMoney(Number(row.montant ?? 0))} (${row.recu}) ? (contre-écriture IN)`,
+      'Restaurer le paiement',
+      { confirmButtonText: 'Oui, restaurer', cancelButtonText: 'Retour', type: 'info' },
+    )
+  } catch { return }
+  try {
+    await ensureUnlock({ force: true, fresh: true })
+  } catch (guardErr) {
+    if (isNoSecretError(guardErr)) {
+      ElMessage.warning(mapAccountingError(guardErr))
+      void router.push('/comptabilite/setup')
+    } else if (isAccountingLockError(guardErr)) {
+      ElMessage.warning(mapAccountingError(guardErr))
+    }
+    return
+  }
+  const payloadWithKey = { id: row.id, idempotencyKey: uuidv4() }
+  try {
+    await strictInvoke('payment:restore', payloadWithKey)
+  } catch (ipcErr) {
+    if (!isAccountingLockError(ipcErr)) {
+      ElMessage.error(ipcErr instanceof Error ? ipcErr.message : 'Restauration impossible')
+      return
+    }
+    try {
+      await ensureUnlock({ force: true, fresh: true })
+      await strictInvoke('payment:restore', payloadWithKey)
+    } catch (retryErr) {
+      ElMessage.error(retryErr instanceof Error ? retryErr.message : 'Restauration impossible')
+      return
+    }
+  }
+  ElMessage.success('Paiement restauré avec succès')
+  if (selected.value) await Promise.all([loadSituation(selected.value.id), loadHistory(selected.value.id)])
+}
+
 async function sendLastReceipt(): Promise<void> {
   if (!lastReceiptId.value) {
     ElMessage.warning('Aucun reçu à envoyer')
@@ -569,7 +781,7 @@ async function sendLastReceipt(): Promise<void> {
 </script>
 
 <style scoped>
-.pay-page { padding: 20px 20px 48px; background: var(--app-page-bg-color, #f5f5f5); min-height: calc(100vh - 70px); box-sizing: border-box; }
+.pay-page { padding: 20px 20px 48px; background: var(--app-page-bg-color, #f5f5f5); height: calc(100vh - 70px); overflow-y: auto; box-sizing: border-box; }
 .pay-head { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
 .pay-head h1 { margin: 0; font-size: 22px; }
 .pay-head p { margin: 4px 0 0; color: var(--el-text-color-secondary); }
@@ -584,5 +796,6 @@ async function sendLastReceipt(): Promise<void> {
 .pay-panel { border: 1px solid var(--el-color-warning); }
 .pay-form { margin-top: 4px; }
 .pay-words { font-size: 13px; color: var(--el-text-color-secondary); }
+.pay-overpay { font-size: 13px; color: var(--el-color-danger); font-weight: 600; margin: 4px 0 0; }
 .pay-actions { display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
 </style>

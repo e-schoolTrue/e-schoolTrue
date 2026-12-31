@@ -17,6 +17,7 @@
         />
         <component
           :is="currentViewComponent"
+          class="wizard-step"
           @configuration-saved="handleConfigurationSaved"
           @go-back="handleGoBack"
         />
@@ -293,10 +294,19 @@ const nextStep = async () => {
 
 .wizard-content {
   flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
   overflow: hidden;
   position: relative;
   padding: 20px 5px;
   box-sizing: border-box;
+}
+
+.wizard-level-hint {
+  height: auto !important;
+  flex-shrink: 0;
+  margin-bottom: 12px;
 }
 
 :deep(.el-card__body) {
@@ -325,11 +335,14 @@ const nextStep = async () => {
   height: 6px;
 }
 
-/* Style pour éviter que le contenu ne saute pendant le chargement du composant */
-.wizard-content > :deep(div) {
+/* Seul le conteneur d'étape défile (l'alerte garde sa hauteur naturelle). */
+.wizard-content > :deep(.wizard-step) {
   width: 100%;
-  height: 100%;
-  overflow: auto;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  box-sizing: border-box;
 }
 
 </style>

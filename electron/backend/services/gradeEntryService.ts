@@ -34,6 +34,7 @@ interface GetGradesInput {
         studentId: number;
         courseId: number;
         period: string;
+        schoolYear?: string;
         grades: Array<{
             categoryId: number;
             score: number;
@@ -130,6 +131,26 @@ export class GradeEntryService {
      * Sauvegarde plusieurs notes pour une matière en une seule transaction
      */
     async bulkSaveGrades(input: BulkSaveGradesInput): Promise<ResultType<any>> {
+        // STRICT par année (dérivé student.schoolYear). schoolYear absent → courante + warn ;
+        // invalide → VALIDATION. Élève hors année → VALIDATION (écriture refusée).
+        // period (Trimestre/Semestre) n'est JAMAIS une année.
+        let sy: string;
+        try {
+            const { resolveStrictSchoolYear } = await import("../lib/yearGuard");
+            sy = await resolveStrictSchoolYear((input as any)?.schoolYear, "gradeEntry:bulkSave");
+        } catch (e) {
+            return { success: false, data: null, message: e instanceof Error ? e.message : "Année scolaire invalide", error: "VALIDATION" };
+        }
+        try {
+            const dsCheck = AppDataSource.getInstance();
+            const st: any = await dsCheck.getRepository(StudentEntity).findOne({ where: { id: (input as any)?.studentId } }).catch(() => null);
+            if (st) {
+                const { matchesSchoolYearValue } = await import("../lib/schoolYear");
+                if (!matchesSchoolYearValue((st as any)?.schoolYear, sy)) {
+                    return { success: false, data: null, message: `Élève hors année scolaire ${sy}`, error: "VALIDATION" };
+                }
+            }
+        } catch { /* best-effort */ }
         const queryRunner = AppDataSource.getInstance().createQueryRunner();
         await queryRunner.connect();
         await queryRunner.startTransaction();
@@ -219,9 +240,27 @@ export class GradeEntryService {
 
     /**
      * Récupère toutes les notes d'un élève pour une matière et une période
+     * STRICT par année (dérivé student.schoolYear, sans migration).
+     * schoolYear absent → année courante ; élève hors année → [] (année vide).
      */
-    async getGradeEntries(input: GetGradesInput): Promise<ResultType<GradeEntryEntity[]>> {
+    async getGradeEntries(input: GetGradesInput & { schoolYear?: string }, explicitYear?: string): Promise<ResultType<GradeEntryEntity[]>> {
+        let sy: string;
         try {
+            const { resolveStrictSchoolYear } = await import("../lib/yearGuard");
+            sy = await resolveStrictSchoolYear(explicitYear ?? (input as any)?.schoolYear, "gradeEntry:get");
+        } catch (e) {
+            return { success: false, data: null, message: e instanceof Error ? e.message : "Année scolaire invalide", error: "VALIDATION" };
+        }
+        try {
+            // Garde année : l'élève fait foi (donnée intrinsèque d'inscription).
+            const { matchesSchoolYearValue } = await import("../lib/schoolYear");
+            try {
+                const ds = AppDataSource.getInstance();
+                const st: any = await ds.getRepository(StudentEntity).findOne({ where: { id: (input as any)?.studentId } }).catch(() => null);
+                if (st && !matchesSchoolYearValue((st as any)?.schoolYear, sy)) {
+                    return { success: true, data: [], message: `Aucune note (élève hors année ${sy})`, error: null };
+                }
+            } catch { /* best-effort */ }
             const period = normalizePeriodName(input.period) || input.period;
             const entries = await this.gradeEntryRepository.find({
                 where: {
@@ -260,12 +299,23 @@ export class GradeEntryService {
         courseId: number,
         classId: number,
         schoolId: number,
-        period: string
+        period: string,
+        schoolYear?: string
     ): Promise<ResultType<CalculatedGradeEntity>> {
+        // STRICT année : schoolYear absent → courante + warn ; invalide → VALIDATION.
+        // period (Trimestre/Semestre) n'est JAMAIS une année.
+        if (schoolYear != null && String(schoolYear).trim() !== "") {
+            try {
+                const { resolveStrictSchoolYear } = await import("../lib/yearGuard");
+                schoolYear = await resolveStrictSchoolYear(schoolYear, "gradeEntry:calculate");
+            } catch (e) {
+                return { success: false, data: null, message: e instanceof Error ? e.message : "Année scolaire invalide", error: "VALIDATION" };
+            }
+        }
         try {
             period = normalizePeriodName(period) || period;
             // Récupérer toutes les notes
-            const entriesResult = await this.getGradeEntries({ studentId, courseId, period });
+            const entriesResult = await this.getGradeEntries({ studentId, courseId, period, ...(schoolYear ? { schoolYear } : {}) });
             console.log(`Nombre de notes récupérées: ${entriesResult.data?.length || 0}`);
             console.log(`Notes:`, entriesResult.data);
 
@@ -621,14 +671,31 @@ export class GradeEntryService {
 
     /**
      * Récupère toutes les moyennes d'un élève pour une période
+     * STRICT par année (dérivé student.schoolYear). schoolYear absent → courante.
      */
     async getStudentAverages(
         studentId: number,
         classId: number,
         schoolId: number,
-        period: string
+        period: string,
+        schoolYear?: string
     ): Promise<ResultType<CalculatedGradeEntity[]>> {
+        let sy: string;
         try {
+            const { resolveStrictSchoolYear } = await import("../lib/yearGuard");
+            sy = await resolveStrictSchoolYear(schoolYear, "gradeEntry:getStudentAverages");
+        } catch (e) {
+            return { success: false, data: null, message: e instanceof Error ? e.message : "Année scolaire invalide", error: "VALIDATION" };
+        }
+        try {
+            const { matchesSchoolYearValue } = await import("../lib/schoolYear");
+            try {
+                const ds = AppDataSource.getInstance();
+                const st: any = await ds.getRepository(StudentEntity).findOne({ where: { id: studentId } }).catch(() => null);
+                if (st && !matchesSchoolYearValue((st as any)?.schoolYear, sy)) {
+                    return { success: true, data: [], message: `Aucune moyenne (élève hors année ${sy})`, error: null };
+                }
+            } catch { /* best-effort */ }
             const averages = await this.calculatedGradeRepository.find({
                 where: { studentId, period },
                 relations: ['course']
@@ -658,10 +725,12 @@ export class GradeEntryService {
      * @param period - La période (ex: "Trimestre 1")
      * @returns Un tableau contenant le classement des élèves avec leur rang et moyenne générale
      */
+    // STRICT par année (élèves filtrés student.schoolYear = canon). Année vide → [].
     async getClassRankings(
         classId: number,
         schoolId: number,
-        period: string
+        period: string,
+        schoolYear?: string
     ): Promise<ResultType<Array<{
         studentId: number;
         studentName: string;
@@ -669,15 +738,24 @@ export class GradeEntryService {
         rank: number;
         totalCoefficients: number;
     }>>> {
+        let sy: string;
+        try {
+            const { resolveStrictSchoolYear: resolveStrictRank } = await import("../lib/yearGuard");
+            sy = await resolveStrictRank(schoolYear, "gradeEntry:getClassRankings");
+        } catch (e) {
+            return { success: false, data: null, message: e instanceof Error ? e.message : "Année scolaire invalide", error: "VALIDATION" };
+        }
         try {
             const dataSource = AppDataSource.getInstance();
+            const { matchesSchoolYearValue } = await import("../lib/schoolYear");
 
             // Récupérer tous les élèves de la classe - utiliser la classe directement
             const studentRepo = dataSource.getRepository(StudentEntity);
-            const students = await studentRepo.find({
+            const allStudents = await studentRepo.find({
                 where: { grade: { id: classId } },
                 relations: ['grade']
             });
+            const students = allStudents.filter((s: any) => matchesSchoolYearValue((s as any)?.schoolYear, sy));
 
             if (students.length === 0) {
                 return {
@@ -829,7 +907,8 @@ export class GradeEntryService {
         studentId: number,
         classId: number,
         schoolId: number,
-        period: string
+        period: string,
+        schoolYear?: string
     ): Promise<ResultType<{
         studentId: number;
         rank: number;
@@ -838,7 +917,7 @@ export class GradeEntryService {
         classAverage: number;
     }>> {
         try {
-            const rankingsResult = await this.getClassRankings(classId, schoolId, period);
+            const rankingsResult = await this.getClassRankings(classId, schoolId, period, schoolYear);
             
             if (!rankingsResult.success || !rankingsResult.data) {
                 throw new Error("Impossible de calculer le classement");
@@ -888,6 +967,7 @@ export class GradeEntryService {
         filters?: {
             gradeId: number;
             period?: string;
+            schoolYear?: string;
         }
     ): Promise<ResultType<Array<{
         studentId: number;
@@ -905,6 +985,14 @@ export class GradeEntryService {
 
             if (!filters.gradeId || typeof filters.gradeId !== 'number' || isNaN(filters.gradeId) || filters.gradeId <= 0) {
                 throw new Error(`gradeId invalide: ${filters.gradeId}`);
+            }
+            // STRICT année centralisé (dérivé student.schoolYear). Absent → courante + warn ; invalide → throw VALIDATION.
+            let syCentral: string;
+            try {
+                const { resolveStrictSchoolYear } = await import("../lib/yearGuard");
+                syCentral = await resolveStrictSchoolYear((filters as any)?.schoolYear, "gradeEntry:getCentralizedRankings");
+            } catch (e) {
+                throw new Error(e instanceof Error ? e.message : "VALIDATION: Année scolaire invalide");
             }
 
             const dataSource = AppDataSource.getInstance();
@@ -942,6 +1030,12 @@ export class GradeEntryService {
             } catch (courseError) {
                 throw new Error(`Erreur lors de la récupération des matières: ${courseError instanceof Error ? courseError.message : 'Unknown error'}`);
             }
+
+            // STRICT : ne garde que les élèves de l'année (année vide → []).
+            try {
+                const { matchesSchoolYearValue } = await import("../lib/schoolYear");
+                students = (students as any[]).filter((s: any) => matchesSchoolYearValue((s as any)?.schoolYear, syCentral));
+            } catch { /* best-effort */ }
 
             const courseMap = new Map<number, any>();
             courses.forEach(course => {
@@ -992,64 +1086,74 @@ export class GradeEntryService {
                     
                     const courseIds = Array.from(courseMap.keys());
 
-                    // Déterminer la période à utiliser (évite le triple-comptage quand filters.period est omis).
-                    // Scope par niveau : périodes du niveau de l'élève (2 en secondaire, 3 sinon).
-                    let effectivePeriod = normalizePeriodName(filters?.period) || undefined;
-                    if (!effectivePeriod) {
-                        const { periods: levelPeriods } = await this.resolveGradePeriods(filters.gradeId);
-                        const fallbackPeriod = levelPeriods[0];
+                    // Période demandée, ou "Toutes" = moyenne des trimestres/périodes
+                    // du niveau qui contiennent des notes pour cet élève.
+                    const { periods: levelPeriods } = await this.resolveGradePeriods(filters.gradeId);
+                    const requestedPeriod = normalizePeriodName(filters?.period) || undefined;
+                    let periodsToUse: string[] = [];
+                    if (requestedPeriod) {
+                        periodsToUse = [requestedPeriod];
+                    } else {
                         try {
                             const distinctPeriods = await this.gradeEntryRepository
                                 .createQueryBuilder('ge')
                                 .select('DISTINCT ge.period', 'period')
                                 .where('ge.studentId = :studentId AND ge.courseId IN (:...courseIds)', {
                                     studentId: student.id,
-                                    courseIds: courseIds
+                                    courseIds: courseIds.length > 0 ? courseIds : [-1]
                                 })
                                 .getRawMany();
-                            const existing = distinctPeriods.map((r: any) => normalizePeriodName(r.period)).filter(Boolean);
-                            // Préfère une période existante APPARTENANT au niveau, sinon 1re du niveau.
-                            effectivePeriod = existing.find((p) => levelPeriods.includes(p)) ?? fallbackPeriod;
+                            const existing = new Set(
+                                distinctPeriods.map((r: any) => normalizePeriodName(r.period)).filter(Boolean)
+                            );
+                            periodsToUse = levelPeriods.filter((p) => existing.has(p));
                         } catch (e) {
                             console.warn('Impossible de récupérer les périodes distinctes', e);
-                            effectivePeriod = fallbackPeriod;
                         }
+                        if (periodsToUse.length === 0) periodsToUse = [levelPeriods[0]];
                     }
 
-                    let averages = await this.calculatedGradeRepository.find({
-                        where: {
-                            studentId: student.id,
-                            courseId: In(courseIds),
-                            period: effectivePeriod
-                        }
-                    });
-
-                    // Vérifier les matières manquantes (pas de moyenne calculée)
-                    const foundCourseIds = new Set(averages.map(a => a.courseId));
-                    const missingCourseIds = courseIds.filter(cId => !foundCourseIds.has(cId));
-
-                    // Fallback: si des matières sont manquantes, tenter le recalcul
-                    if (missingCourseIds.length > 0 && courseIds.length > 0) {
-                        console.log(`⚠️ ${missingCourseIds.length} matière(s) sans moyenne calculée pour élève ${student.id} — recalcul pour période ${effectivePeriod}...`);
-                        for (const cId of missingCourseIds) {
-                            try {
-                                await this.calculateAndCacheGrade(student.id, cId, filters.gradeId, schoolId, effectivePeriod);
-                            } catch (calcErr) {
-                                console.warn(`❌ Échec recalcul élève ${student.id} matière ${cId}:`, calcErr);
-                            }
-                        }
-
-                        averages = await this.calculatedGradeRepository.find({
+                    const courseAccum = new Map<number, { sum: number; count: number }>();
+                    for (const period of periodsToUse) {
+                        let averages = await this.calculatedGradeRepository.find({
                             where: {
                                 studentId: student.id,
                                 courseId: In(courseIds),
-                                period: effectivePeriod
+                                period
                             }
                         });
+                        const foundCourseIds = new Set(averages.map(a => a.courseId));
+                        const missingCourseIds = courseIds.filter(cId => !foundCourseIds.has(cId));
+                        if (missingCourseIds.length > 0 && courseIds.length > 0) {
+                            console.log("Recalcul de " + missingCourseIds.length + " matière(s) pour élève " + student.id + " période " + period);
+                            for (const cId of missingCourseIds) {
+                                try {
+                                    await this.calculateAndCacheGrade(student.id, cId, filters.gradeId, schoolId, period);
+                                } catch (calcErr) {
+                                    console.warn('Échec recalcul élève ' + student.id + ' matière ' + cId + ':', calcErr);
+                                }
+                            }
+                            averages = await this.calculatedGradeRepository.find({
+                                where: {
+                                    studentId: student.id,
+                                    courseId: In(courseIds),
+                                    period
+                                }
+                            });
+                        }
+                        for (const avg of averages) {
+                            if (!avg.courseId || avg.finalAverage == null) continue;
+                            const acc = courseAccum.get(avg.courseId) ?? { sum: 0, count: 0 };
+                            acc.sum += Number(avg.finalAverage);
+                            acc.count += 1;
+                            courseAccum.set(avg.courseId, acc);
+                        }
                     }
-                    
-                    console.log(`Élève ${student.id}: ${averages.length} moyennes trouvées pour les ${courseMap.size} matières`);
-                    
+                    const averages = Array.from(courseAccum.entries()).map(([courseId, acc]) => ({
+                        courseId,
+                        finalAverage: acc.count > 0 ? Math.round((acc.sum / acc.count) * 100) / 100 : 0,
+                    }));
+
                     const studentScores: Array<{
                         courseId: number;
                         courseName: string;
@@ -1210,6 +1314,14 @@ export class GradeEntryService {
             if (!filters.gradeId || typeof filters.gradeId !== 'number' || isNaN(filters.gradeId) || filters.gradeId <= 0) {
                 throw new Error(`gradeId invalide: ${filters.gradeId}`);
             }
+            // STRICT année (dérivé student.schoolYear). Absent → courante + warn ; invalide → throw VALIDATION.
+            let syAnnual: string;
+            try {
+                const { resolveStrictSchoolYear } = await import("../lib/yearGuard");
+                syAnnual = await resolveStrictSchoolYear((filters as any)?.schoolYear, "gradeEntry:getAnnualRankings");
+            } catch (e) {
+                throw new Error(e instanceof Error ? e.message : "VALIDATION: Année scolaire invalide");
+            }
 
             const dataSource = AppDataSource.getInstance();
             const studentRepo = dataSource.getRepository(StudentEntity);
@@ -1225,10 +1337,15 @@ export class GradeEntryService {
                 console.warn('Could not determine school ID for fallback recalculation', e);
             }
 
-            const students = await studentRepo.find({
+            let studentsAnnual: any[] = await studentRepo.find({
                 where: { grade: { id: filters.gradeId } },
                 relations: ['grade']
             });
+            try {
+                const { matchesSchoolYearValue } = await import("../lib/schoolYear");
+                studentsAnnual = (studentsAnnual as any[]).filter((s: any) => matchesSchoolYearValue((s as any)?.schoolYear, syAnnual));
+            } catch { /* best-effort */ }
+            const students = studentsAnnual;
 
             const courses = await courseRepo.createQueryBuilder('course')
                 .leftJoinAndSelect('course.grades', 'grades')
@@ -1373,21 +1490,12 @@ export class GradeEntryService {
 
                     const sex = (student.sex === 'male' || student.sex === 'female') ? student.sex : 'male';
 
-                    const distinctions = {
-                        tableauHonneur: annualAverage >= 16,
-                        felicitations: annualAverage >= 14 && annualAverage < 16,
-                        encouragements: annualAverage >= 12 && annualAverage < 14
-                    };
-
-                    const discipline = {
-                        avertissementTravail: annualAverage < 10 && annualAverage >= 8,
-                        blameTravail: annualAverage < 8,
-                        avertissementConduite: false,
-                        blameConduite: false,
-                        exclusionTemporaire: false
-                    };
-
-                    const finalDecision = annualAverage >= 10 ? 'Admis' : 'Redouble';
+                    const { baseForLevel, evaluateAnnual } = await import("../lib/grading");
+                    const gradeBase = baseForLevel(gradeLevel);
+                    const annualEval = evaluateAnnual(annualAverage, gradeBase, gradeLevel);
+                    const distinctions = annualEval.distinctions;
+                    const discipline = annualEval.discipline;
+                    const finalDecision = annualEval.finalDecision;
 
                     // Moyennes par période SANS index en dur : mapping dynamique
                     // (2 périodes en secondaire, 3 sinon). Champs trim* gardés
@@ -1403,6 +1511,7 @@ export class GradeEntryService {
                         trim2Average: atIdx(1),
                         trim3Average: atIdx(2),
                         annualAverage,
+                        base: gradeBase,
                         rank: 0,
                         totalScores: 0,
                         averageScores: 0,

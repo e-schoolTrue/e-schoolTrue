@@ -37,6 +37,13 @@
         </template>
       </el-upload>
     </el-form-item>
+    <PhotoEditorDialog
+      v-model="editorOpen"
+      :src="editorSrc"
+      aspect="portrait"
+      title="Photo de l'élève"
+      @confirm="onPhotoConfirm"
+    />
   </div>
 </template>
 
@@ -45,26 +52,49 @@ import { ref } from 'vue'
 import { Plus } from '@element-plus/icons-vue'
 import type { UploadProps, UploadUserFile } from 'element-plus'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { watch } from 'vue'
+import PhotoEditorDialog from '@/components/common/PhotoEditorDialog.vue'
 
 const props = defineProps(['formData']);
 
 const imageUrl = ref('');
+const editorOpen = ref(false);
+const editorSrc = ref('');
+
+watch(() => props.formData?.photo?.content, (content) => {
+  if (typeof content === 'string' && content && !imageUrl.value) imageUrl.value = content;
+}, { immediate: true });
 
 const handleAvatarChange: UploadProps['onChange'] = (uploadFile) => {
+  const raw = uploadFile.raw;
+  if (!raw) return;
+  if (raw.type !== 'image/jpeg' && raw.type !== 'image/png') {
+    ElMessage.error('La photo doit être au format JPG ou PNG.');
+    return;
+  }
+  if (raw.size / 1024 / 1024 > 2) {
+    ElMessage.error('La taille de la photo ne doit pas dépasser 2 Mo.');
+    return;
+  }
   const reader = new FileReader();
   reader.onload = (e) => {
-    imageUrl.value = e.target?.result as string;
-    if (props.formData) {
-      props.formData.photo = {
-        name: uploadFile.name,
-        type: uploadFile.raw?.type,
-        size: uploadFile.size,
-        content: e.target?.result as string
-      };
-    }
+    editorSrc.value = String(e.target?.result || '');
+    editorOpen.value = true;
   };
-  reader.readAsDataURL(uploadFile.raw!);
+  reader.readAsDataURL(raw);
 };
+
+function onPhotoConfirm(payload: { dataUrl: string; file: File }) {
+  imageUrl.value = payload.dataUrl;
+  if (props.formData) {
+    props.formData.photo = {
+      name: payload.file.name,
+      type: payload.file.type,
+      size: payload.file.size,
+      content: payload.dataUrl
+    };
+  }
+}
 
 const handleDocumentChange: UploadProps['onChange'] = (uploadFile) => {
   const reader = new FileReader();

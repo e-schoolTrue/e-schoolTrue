@@ -76,7 +76,7 @@
           <td :class="getGradeClass(grade.examAverage)">{{ formatNumber(grade.examAverage) }}</td>
           <td :class="getGradeClass(grade.average)">{{ formatNumber(grade.average) }}</td>
           <td class="bg-gray">{{ formatNumber(grade.weightedValue) }}</td>
-          <td class="appreciation">{{ grade.appreciation || getAppreciation(grade.average) }}</td>
+          <td class="appreciation">{{ grade.appreciation || getAppreciation(grade.average, gradeBase, level) }}</td>
           <td class="professor-name">{{ grade.professorName || '-' }}</td>
         </tr>
       </tbody>
@@ -97,7 +97,7 @@
             <td v-for="cat in categories" :key="cat.code"></td>
             <td colspan="2"></td>
             <td colspan="2" class="value-moyenne" :style="{ color: options.primaryColor }">
-              {{ formatNumber(generalAverage) }} / 20
+              {{ formatNumber(generalAverage) }} / {{ gradeBase }}
             </td>
             <td colspan="2"></td>
           </tr>
@@ -105,14 +105,14 @@
      </table>
 
      <!-- Détails des notes de cours -->
-     <div v-if="hasCourseNotes" class="course-notes-section">
+     <div v-if="hasCourseNotes && !isPrimary" class="course-notes-section">
        <div class="section-title">
          Détails des Notes de Cours
        </div>
        <div v-for="grade in processedGrades" :key="grade.courseId" class="course-notes-block">
          <div class="course-header">
            <span class="course-title">{{ grade.courseName }}</span>
-           <span class="course-average">Moyenne : {{ formatNumber(grade.average) }} / 20</span>
+           <span class="course-average">Moyenne : {{ formatNumber(grade.average) }} / {{ gradeBase }}</span>
          </div>
          <div v-for="(cat, catIndex) in getCourseCategoryNotes(grade)" :key="catIndex" class="note-category">
            <div class="category-header">
@@ -127,7 +127,7 @@
            </div>
            <div class="category-summary">
              <span class="summary-label">Moyenne catégorie :</span>
-             <span class="summary-value">{{ formatNumber(cat.average) }} / 20</span>
+             <span class="summary-value">{{ formatNumber(cat.average) }} / {{ gradeBase }}</span>
            </div>
          </div>
        </div>
@@ -192,7 +192,7 @@
         </div>
         <div class="appreciation-box">
           <div class="appreciation-title">Appréciation Globale</div>
-          <div class="appreciation-value">{{ annualAppreciation || getAppreciation(computedAnnualAverage) }}</div>
+          <div class="appreciation-value">{{ annualAppreciation || getAppreciation(computedAnnualAverage, gradeBase, level) }}</div>
         </div>
       </div>
     </div>
@@ -203,11 +203,11 @@
         <div class="summary-left">
           <div class="summary-line">
             <span>Moyenne Trimestrielle :</span>
-            <span class="value">{{ formatNumber(generalAverage) }} /20</span>
+            <span class="value">{{ formatNumber(generalAverage) }} / {{ gradeBase }}</span>
           </div>
           <div class="summary-line">
             <span>Moyenne de la Classe :</span>
-            <span class="value">{{ formatNumber(classAverage) }} /20</span>
+            <span class="value">{{ formatNumber(classAverage) }} / {{ gradeBase }}</span>
           </div>
           <div class="signature">
             {{ signatoryLeftLabel }}
@@ -241,7 +241,7 @@
 
 <script setup lang="ts">
 import { computed } from 'vue';
-import { getAppreciation, formatNumber } from '@/utils/grade';
+import { getAppreciation, formatNumber, baseForLevel, isPrimaryLevel } from '@/utils/grade';
 
 interface AnnualDecision {
   honors: boolean;
@@ -279,6 +279,10 @@ interface Props {
   annualAppreciation?: string;
   isFinalPeriod?: boolean;
   categories?: { code: string; name: string; isExam: boolean }[];
+  level?: string | null;
+  base?: number;
+  periodAverages?: number[];
+  periods?: string[];
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -305,7 +309,11 @@ const props = withDefaults(defineProps<Props>(), {
   decisions: undefined,
   annualAppreciation: undefined,
   isFinalPeriod: false,
-  categories: () => []
+  categories: () => [],
+  level: undefined,
+  base: undefined,
+  periodAverages: () => [],
+  periods: () => []
 });
 
 const countryHeaderMap: Record<string, { countryName: string; motto: string; ministry: string; inspection: string }> = {
@@ -355,6 +363,9 @@ const countryData = computed(() => {
   };
 });
 
+const gradeBase = computed(() => baseForLevel(props.level, props.base));
+const isPrimary = computed(() => isPrimaryLevel(props.level));
+
 const containerStyle = computed(() => ({
   fontFamily: "'Arial Narrow', Arial, sans-serif"
 }));
@@ -388,13 +399,19 @@ const computedAnnualAverage = computed(() => {
   return 0;
 });
 
-const decisionLabels: Record<string, string> = {
-  honors: 'Tableau d\'honneur',
+const decisionLabels = computed<Record<string, string>>(() => isPrimary.value ? {
+  honors: "Tableau d'honneur",
+  admitted: 'Admis(e)',
+  session: 'Session',
+  repeat: 'Ajourné(e)',
+  excluded: 'Exclusion'
+} : {
+  honors: "Tableau d'honneur",
   admitted: 'Admis(e) en classe Sup',
   session: 'Session',
   repeat: 'Redouble',
   excluded: 'Exclusion'
-};
+});
 
 const decisionState = computed(() => ({
   honors: props.decisions?.honors || false,
@@ -405,10 +422,18 @@ const decisionState = computed(() => ({
 }));
 
 const processedGrades = computed(() => {
-  return props.grades.map(g => ({
-    ...g,
-    weightedValue: (g.average || 0) * (g.coefficient || 1)
-  }));
+  const base = gradeBase.value;
+  return props.grades.map(g => {
+    const note = isPrimary.value
+      ? Number((g.examAverage && g.examAverage > 0 ? g.examAverage : g.average) || 0)
+      : Number(g.average || 0);
+    return {
+      ...g,
+      average: note,
+      appreciation: g.appreciation || getAppreciation(note, base, props.level),
+      weightedValue: note * (g.coefficient || 1)
+    };
+  });
 });
 
 const totalCoefficients = computed(() => {
@@ -432,10 +457,10 @@ const signatoryLeftLabel = computed(() => props.options?.signatoryLeft || 'Le Pr
 const signatoryRightLabel = computed(() => props.options?.signatoryRight || 'Le Directeur');
 
 const getGradeClass = (grade: number) => {
-  if (grade < 10) return 'grade-low';
-  if (grade >= 16) return 'grade-excellent';
-  if (grade >= 14) return 'grade-good';
-  return '';
+  const base = gradeBase.value;
+  if (grade < 0.5 * base) return 'text-red-600';
+  if (grade >= 0.7 * base) return 'text-green-600';
+  return 'text-gray-800';
 };
 
 const getCategoryAverage = (grade: any, code: string) => {

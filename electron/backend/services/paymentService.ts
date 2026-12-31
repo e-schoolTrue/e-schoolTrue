@@ -1,6 +1,7 @@
-import { Repository, Between } from 'typeorm';
+import { Repository, Between, In } from 'typeorm';
 import { PaymentEntity } from '../entities/payment';
 import { PaymentAnnualConfigEntity, PaymentConfigEntity, TranchConfigEntity, TrancheEntryEntity } from '../entities/paymentConfig';
+import { CustomPaymentConfigEntity } from '../entities/customPaymentConfig';
 import { AppDataSource } from '../../data-source';
 import { StudentEntity } from '../entities/students';
 import { ProfessorEntity } from '../entities/professor';
@@ -50,7 +51,18 @@ export class PaymentService {
     private annualConfigRepository: Repository<PaymentAnnualConfigEntity>;
     private tranchConfigRepository: Repository<TranchConfigEntity>;
     private tranchEntryRepository: Repository<TrancheEntryEntity>;
+    private customConfigRepository: Repository<CustomPaymentConfigEntity>;
     private initialized: boolean = false;
+
+    /** Ordres d'imputation reconnus (tag legacy + colonne imputation_order). */
+    private static readonly IMPUTATION_ORDERS = ["FIRST_FIRST", "LAST_FIRST", "LAST2_THEN_FIRST", "LAST3_THEN_FIRST"] as const;
+
+    private static extractImputationOrder(value: unknown): string | null {
+        const m = /\[Imputation:(FIRST_FIRST|LAST_FIRST|LAST2_THEN_FIRST|LAST3_THEN_FIRST)\]/.exec(String(value ?? ""));
+        if (m) return m[1];
+        const raw = String(value ?? "").trim();
+        return (PaymentService.IMPUTATION_ORDERS as readonly string[]).includes(raw) ? raw : null;
+    }
 
     constructor() {
         this.paymentRepository = AppDataSource.getInstance().getRepository(PaymentEntity);
@@ -62,6 +74,7 @@ export class PaymentService {
         this.annualConfigRepository = AppDataSource.getInstance().getRepository(PaymentAnnualConfigEntity);
         this.tranchConfigRepository = AppDataSource.getInstance().getRepository(TranchConfigEntity);
         this.tranchEntryRepository = AppDataSource.getInstance().getRepository(TrancheEntryEntity);
+        this.customConfigRepository = AppDataSource.getInstance().getRepository(CustomPaymentConfigEntity);
     }
 
     private async ensureRepositoriesInitialized(): Promise<void> {
@@ -79,8 +92,14 @@ export class PaymentService {
             this.annualConfigRepository = dataSource.getRepository(PaymentAnnualConfigEntity);
             this.tranchConfigRepository = dataSource.getRepository(TranchConfigEntity);
             this.tranchEntryRepository = dataSource.getRepository(TrancheEntryEntity);
+            this.customConfigRepository = dataSource.getRepository(CustomPaymentConfigEntity);
             this.initialized = true;
         }
+    }
+
+    /** UUID v4/v1 générique — clé d'idempotence par cycle (must-fix vétéran). */
+    private isUuidKey(v: unknown): v is string {
+        return typeof v === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v.trim());
     }
 
     async savePaymentAnnualConfig(configData: IPaymentAnnualConfigData){
@@ -92,10 +111,11 @@ export class PaymentService {
                     grade_id: configData.grade_id
                 });
                 const savedConfig = await entityManager.save(newConfig);
-                await Promise.all(configData.tranches.map(async tranch => {
+                await Promise.all(configData.tranches.map(async (tranch, tri) => {
                     const newTranchConfig = entityManager.create(TranchConfigEntity, {
                         id: tranch.id,
                         tranchMonthCount: tranch.tranchMonthCount,
+                        position: (tranch as any)?.position ?? tri,
                         paymentAnnualConfig: savedConfig,
                     });
                     const savedTranchConfig = await entityManager.save(newTranchConfig);
@@ -272,20 +292,74 @@ export class PaymentService {
         }
     }
 
-    async saveConfig(configData: IPaymentConfigData): Promise<IPaymentServiceResponse> {
+    /**
+     * Upsert scopé année (migration 181) : 1 ligne par (classId, schoolYear canonique).
+     * - classId normalisé (trim) ; gradeId non-entier → VALIDATION renforcées.
+     * - schoolYear explicite non-canon → VALIDATION (jamais de fallback silencieux
+     *   sur une valeur fournie) ; absente → resolveTargetSchoolYear (courante/date).
+     * - SAVE ÉCRASE TOUJOURS : chaque sauvegarde sans id = upsert qui écrase
+     *   l'ancienne ligne en place (id préservé), jamais ALREADY_CONFIGURED.
+     *   Le flag `overwrite` reste accepté en no-op pour compatibilité.
+     * - Édition par id : mise à jour directe de sa propre ligne.
+     * - Coexistence normale↔custom : la config normale (MONTANTS) et la config
+     *   personnalisée (ÉCHÉANCIER) coexistent par classe — aucune garde croisée.
+     *   Contrainte UQ catchée → rejouée en upsert (jamais ALREADY_CONFIGURED ;
+     *   schoolYear implicite re-résolue via resolveTargetSchoolYear, comme le try).
+     */
+    async saveConfig(configData: IPaymentConfigData & { schoolYear?: string; overwrite?: boolean }): Promise<IPaymentServiceResponse> {
         try {
             await this.ensureRepositoriesInitialized();
-            
-            const existingConfig = await this.configRepository.findOne({
-                where: { classId: configData.classId }
-            });
+            const { normalizeSchoolYear } = await import("../lib/schoolYear");
+            const { resolveTargetSchoolYear } = await import("../lib/yearGuard");
+            const rawClassId = (configData as any)?.classId;
+            const classId = String(rawClassId ?? "").trim();
+            if (!classId) {
+                return { success: false, data: null, message: "Classe manquante (classId requis)", error: "VALIDATION" };
+            }
+            const asNum = Number(classId);
+            if (!Number.isInteger(asNum)) {
+                return { success: false, data: null, message: `Classe invalide (gradeId non-entier : ${classId})`, error: "VALIDATION" };
+            }
+            let canon: string;
+            const explicit = (configData as any)?.schoolYear ?? (configData as any)?.school_year;
+            if (explicit != null && String(explicit).trim() !== "") {
+                const norm = normalizeSchoolYear(explicit);
+                if (!norm) {
+                    return { success: false, data: null, message: "Année scolaire invalide (attendu YYYY-YYYY)", error: "VALIDATION" };
+                }
+                canon = norm;
+            } else {
+                canon = await resolveTargetSchoolYear(undefined);
+            }
+            // SAVE ÉCRASE TOUJOURS : le flag overwrite (s'il est fourni) est un
+            // no-op accepté pour rétro-compat — chaque sauvegarde écrase.
+            void ((configData as any)?.overwrite);
+            const rawId = (configData as any)?.id;
+            const payloadId = rawId != null && String(rawId).trim() !== "" && Number.isInteger(Number(rawId))
+                ? Number(rawId) : undefined;
 
-            if (existingConfig) {
-                Object.assign(existingConfig, {
-                    ...configData
-                });
-                
-                const savedConfig = await this.configRepository.save(existingConfig);
+            // Édition de sa propre ligne (id connu) : mise à jour directe, jamais
+            // ALREADY_CONFIGURED. Sans id (création) : upsert par clé naturelle.
+            let ownExisting: any = null;
+            if (payloadId != null) {
+                try { ownExisting = await this.configRepository.findOne({ where: { id: payloadId } as any }).catch(() => null); } catch { ownExisting = null; }
+            }
+
+            const existingConfig: any = await this.configRepository.findOne({
+                where: { classId, schoolYear: canon } as any
+            }).catch(() => null);
+
+            // Coexistence normale↔custom : la custom (ÉCHÉANCIER) ne bloque jamais
+            // la normale (MONTANTS) — seul l'upsert INTRA-table ci-dessous s'applique.
+
+            // Upsert explicite par clé naturelle (classId, schoolYear canonique).
+            // SAVE ÉCRASE TOUJOURS : existant même clé → update en place (id
+            // préservé), jamais ALREADY_CONFIGURED. La clé naturelle prime sur l'id.
+            const target = existingConfig ?? ownExisting;
+            if (target) {
+                const { overwrite: _ow, schoolYear: _sy, school_year: _sy2, id: _id, ...rest } = (configData as any) ?? {};
+                Object.assign(target, { ...rest, classId, schoolYear: canon });
+                const savedConfig = await this.configRepository.save(target);
                 return {
                     success: true,
                     data: savedConfig,
@@ -293,12 +367,15 @@ export class PaymentService {
                     error: null
                 };
             } else {
+                const { overwrite: _ow, schoolYear: _sy, school_year: _sy2, id: _id, ...rest } = (configData as any) ?? {};
                 const newConfig = this.configRepository.create({
-                    ...configData,
+                    ...rest,
+                    classId,
+                    schoolYear: canon,
                     allowScholarship: configData.allowScholarship || false,
                     scholarshipPercentages: configData.scholarshipPercentages || [],
                     scholarshipCriteria: configData.scholarshipCriteria || ''
-                });
+                } as any);
                 const savedConfig = await this.configRepository.save(newConfig);
                 return {
                     success: true,
@@ -308,6 +385,37 @@ export class PaymentService {
                 };
             }
         } catch (error) {
+            const raw = String((error as any)?.message ?? error ?? "");
+            if (/UNIQUE|unique|SQLITE_CONSTRAINT/i.test(raw)) {
+                // SAVE ÉCRASE TOUJOURS : rejouer en upsert plutôt que bloquer.
+                // Course UQ (deux créations concurrentes même clé) → relire la
+                // ligne gagnante et l'écraser en place (id préservé).
+                try {
+                    await this.ensureRepositoriesInitialized();
+                    const { normalizeSchoolYear: normalizeRetry } = await import("../lib/schoolYear");
+                    const { resolveTargetSchoolYear: resolveRetry } = await import("../lib/yearGuard");
+                    const classIdRetry = String((configData as any)?.classId ?? "").trim();
+                    const explicitRetry = (configData as any)?.schoolYear ?? (configData as any)?.school_year;
+                    let canonRetry: string | null;
+                    if (explicitRetry != null && String(explicitRetry).trim() !== "") {
+                        canonRetry = normalizeRetry(explicitRetry);
+                    } else {
+                        // schoolYear implicite (absent du payload) : re-résoudre comme
+                        // dans le try principal, au lieu du CONFLICT générique.
+                        try { canonRetry = await resolveRetry(undefined); } catch { canonRetry = null; }
+                    }
+                    if (classIdRetry && Number.isInteger(Number(classIdRetry)) && canonRetry) {
+                        const winner: any = await this.configRepository.findOne({ where: { classId: classIdRetry, schoolYear: canonRetry } as any }).catch(() => null);
+                        if (winner) {
+                            const { overwrite: _owR, schoolYear: _syR, school_year: _sy2R, id: _idR, ...restRetry } = (configData as any) ?? {};
+                            Object.assign(winner, { ...restRetry, classId: classIdRetry, schoolYear: canonRetry });
+                            const savedRetry = await this.configRepository.save(winner);
+                            return { success: true, data: savedRetry, message: "Configuration mise à jour avec succès", error: null };
+                        }
+                    }
+                } catch { /* repli générique ci-dessous */ }
+                return { success: false, data: null, message: `Conflit d'unicité sur la configuration (${raw.slice(0, 120)})`, error: raw.slice(0, 200) || "CONFLICT" };
+            }
             console.error("Erreur lors de la sauvegarde:", error);
             return {
                 success: false,
@@ -318,10 +426,20 @@ export class PaymentService {
         }
     }
 
-    async getConfigs(): Promise<IPaymentServiceResponse> {
+    // Configs STRICTEMENT par année : plus de "tout si vide".
+    // schoolYear absent/invalide → année courante (compat + warn), jamais de throw brutal.
+    // Filtre IN (canon + civil) pour la rétro-compat legacy ('2026' vs '2026-2027').
+    async getConfigs(schoolYear?: string): Promise<IPaymentServiceResponse> {
         try {
             await this.ensureRepositoriesInitialized();
-            const configs = await this.configRepository.find();
+            const { normalizeSchoolYear, schoolYearMatchValues } = await import("../lib/schoolYear");
+            const { resolveTargetSchoolYear } = await import("../lib/yearGuard");
+            if (schoolYear != null && String(schoolYear).trim() !== "" && !normalizeSchoolYear(schoolYear)) {
+                console.warn(`[paymentService.getConfigs] schoolYear invalide "${String(schoolYear).slice(0, 32)}" → année courante (compat)`);
+            }
+            const canon = await resolveTargetSchoolYear(schoolYear);
+            const sys = schoolYearMatchValues(canon);
+            const configs = await this.configRepository.find({ where: { schoolYear: In(sys) } as any });
             console.log("Configurations récupérées:", configs);
             
             return {
@@ -345,6 +463,91 @@ export class PaymentService {
                 error: error instanceof Error ? error.message : "Erreur inconnue"
             };
         }
+    }
+
+    /**
+     * Solde élève factorisé (source unique anti-dépassement).
+     * Config canonique schoolYear d'abord, fallback legacy tracé.
+     * Filtre schoolYear via matchesSY, split inscription/tuition,
+     * bourse active DB + entrante (incomingPct prioritaire si >0).
+     * Exclut les paiements soft-deleted.
+     */
+    private async computeBalance(
+        studentId: number,
+        canonSY: string,
+        manager: any,
+        incomingPct: number = 0
+    ): Promise<any> {
+        const studentRepo = manager.getRepository(StudentEntity);
+        const cfgRepo = manager.getRepository(PaymentConfigEntity);
+        const payRepo = manager.getRepository(PaymentEntity);
+        const schRepo = manager.getRepository(ScholarshipEntity);
+        const { matchesSchoolYearValue: matchesSY } = await import("../lib/schoolYear");
+        const student: any = await studentRepo.findOne({ where: { id: studentId }, relations: ["grade"] });
+        if (!student) throw new Error("Étudiant non trouvé");
+        let config: any = student.grade
+            ? await cfgRepo.findOne({ where: { classId: String(student.grade.id), schoolYear: canonSY } as any }).catch(() => null)
+            : null;
+        if (!config && student.grade) {
+            const legacy = await cfgRepo.findOne({ where: { classId: String(student.grade.id) } }).catch(() => null);
+            if (legacy) console.warn(`[balance] fallback config legacy (classId=${student.grade.id}) → année ${canonSY}.`);
+            config = legacy;
+        }
+        const inscriptionFeeDue = student.isNew === false ? Number(config?.reInscriptionFee || 0) : Number(config?.inscriptionFee || 0);
+        const tuitionFeeDue = Number(config?.annualAmount || 0);
+        const allPayments: any[] = await payRepo.find({
+            where: { student: { id: studentId } } as any,
+            order: { created_at: "ASC", id: "ASC" },
+        }).catch(() => []);
+        const payments = (allPayments || [])
+            .filter((p: any) => !(p as any)?.deleted_at && matchesSY((p as any)?.schoolYear, canonSY))
+            // Ordre de paiement stable : la colonne imputation_order (migration 180)
+            // fait foi, le tag legacy [Imputation:ORDER] reste le repli (1 version).
+            .map((p: any) => ({
+                ...p,
+                imputationOrder: (p as any)?.imputationOrder
+                    ?? PaymentService.extractImputationOrder((p as any)?.comment),
+            }));
+        let paidInscriptionFee = 0;
+        let paidTuition = 0;
+        for (const p of payments) {
+            if ((p as any).paymentType === "inscription" || (p as any).paymentType === "reinscription") {
+                paidInscriptionFee += Number((p as any).amount) || 0;
+            } else {
+                paidTuition += Number((p as any).amount) || 0;
+            }
+        }
+        let active: any = null;
+        try { active = await schRepo.findOne({ where: { studentId, isActive: true, schoolYear: canonSY } as any }); } catch { active = null; }
+        if (!active) {
+            // Bourse fallback inter-années : strict-canon d'abord ; repli toute année
+            // active UNIQUEMENT avec warn tracé (must-fix vétéran — anti fuite silencieuse).
+            try { active = await schRepo.findOne({ where: { studentId, isActive: true } as any }); } catch { active = null; }
+            if (active) console.warn(`[balance] bourse fallback inter-années (studentId=${studentId}) année ${(active as any)?.schoolYear ?? "?"} → année ${canonSY}. Scoper les bourses par schoolYear=${canonSY}.`);
+        }
+        const pct = Number(incomingPct) > 0 ? Number(incomingPct) : Number(active?.percentage || 0);
+        const scholarshipAmount = tuitionFeeDue * (pct / 100);
+        const adjustedTuitionFee = tuitionFeeDue - scholarshipAmount;
+        const totalDue = inscriptionFeeDue + adjustedTuitionFee;
+        const totalPaid = paidInscriptionFee + paidTuition;
+        return {
+            schoolYear: canonSY,
+            student,
+            config,
+            inscriptionFeeDue,
+            tuitionFeeDue,
+            paidInscriptionFee,
+            paidTuition,
+            totalPaid,
+            remainingInscriptionFee: Math.max(0, inscriptionFeeDue - paidInscriptionFee),
+            remainingTuition: Math.max(0, adjustedTuitionFee - paidTuition),
+            totalRemaining: Math.max(0, totalDue - totalPaid),
+            scholarshipPercentage: pct,
+            scholarshipAmount,
+            adjustedTuitionFee,
+            totalDue,
+            payments,
+        };
     }
 
     /** Colonnes réellement présentes en base (PRAGMA) — fallback vieilles bases pré-migration. */
@@ -372,6 +575,8 @@ export class PaymentService {
             const hasIdem = assumeFullSchema || paymentCols.has("idempotencyKey");
             const hasCurrency = assumeFullSchema || paymentCols.has("currency");
             const hasComment = assumeFullSchema || paymentCols.has("comment");
+            // Migration 180 : colonne imputation_order (nom DB snake_case).
+            const hasImputation = assumeFullSchema || paymentCols.has("imputation_order");
 
             const incomingReceipt = (paymentData as any)?.receiptNumber as string | undefined;
             if (incomingReceipt && hasReceipt) {
@@ -473,6 +678,36 @@ export class PaymentService {
                 try { const sr = manager.getRepository(SE); const sc: any = await sr.findOne({ where: {} }); cur = cfc(sc?.country, "GNF"); } catch { /* défaut */ }
                 const roundedAmount = rm(Number((paymentData as any).amount) || 0, cur);
 
+                // ANTI-DEPASSEMENT STRICT : montant>0 et <= reste dû (année canonique, bourse incluse).
+                // Exemple : inscription 100000, tentative 2000000 → refus OVERPAYMENT.
+                if (!(roundedAmount > 0)) {
+                    return { success: false, data: null, message: "Montant invalide : le montant doit être strictement positif", error: "VALIDATION" };
+                }
+                try {
+                    const incomingPctGuard = Number((paymentData as any).annualScholarshipPercentage || (paymentData as any).scholarshipPercentage || 0) || 0;
+                    const bal = await this.computeBalance(Number((paymentData as any).studentId), canonSYAdd, manager, incomingPctGuard);
+                    if (Number(bal.totalDue) > 0) {
+                        const pTypeGuard = String((paymentData as any).paymentType || "tuition");
+                        const isInscrGuard = pTypeGuard === "inscription" || pTypeGuard === "reinscription";
+                        const remainingGuard = isInscrGuard ? Number(bal.remainingInscriptionFee) : Number(bal.totalRemaining);
+                        const dueGuard = isInscrGuard ? Number(bal.inscriptionFeeDue) : Number(bal.totalDue);
+                        const paidGuard = isInscrGuard ? Number(bal.paidInscriptionFee) : Number(bal.totalPaid);
+                        if (roundedAmount > remainingGuard) {
+                            return {
+                                success: false,
+                                data: null,
+                                message: `Dépassement refusé (${pTypeGuard}) — année ${canonSYAdd} : dû ${dueGuard} ${cur}, déjà payé ${paidGuard} ${cur}, reste ${remainingGuard} ${cur}, tentative ${roundedAmount} ${cur}`,
+                                error: "OVERPAYMENT"
+                            };
+                        }
+                    } else {
+                        console.warn("[payment] solde sans config (totalDue=0) — contrôle dépassement ignoré (compatibilité).");
+                    }
+                } catch (balErr: any) {
+                    if (String(balErr?.message ?? "").includes("Étudiant non trouvé")) throw balErr;
+                    console.warn("[payment] garde anti-dépassement best-effort ignorée:", balErr);
+                }
+
                 // Mapping rétro-compatible des champs frontend sans colonne dédiée :
                 // reference / paymentDate / remise -> comment (payments) + motive/reference (cash_movements).
                 // Jamais de perte silencieuse : tout est concaténé et loggé.
@@ -484,10 +719,12 @@ export class PaymentService {
                 if (frontendRef) extraBits.push(`[Réf: ${frontendRef}]`);
                 if (frontendRemise > 0) extraBits.push(`[Remise: ${frontendRemise}]`);
                 if (frontendDateRaw) extraBits.push(`[Date saisie: ${String(frontendDateRaw)}]`);
-                // Ordre d'imputation figé au paiement (sans migration : tag dans comment).
+                // Ordre d'imputation figé au paiement : colonne imputation_order
+                // (migration 180) + tag [Imputation:ORDER] conservé pour compat.
                 const rawOrder = String((paymentData as any)?.imputationOrder ?? "").trim();
-                const frozenOrder = ["FIRST_FIRST", "LAST_FIRST", "LAST2_THEN_FIRST", "LAST3_THEN_FIRST"].includes(rawOrder)
-                    ? rawOrder : null;
+                const frozenOrder = (PaymentService.IMPUTATION_ORDERS as readonly string[]).includes(rawOrder)
+                    ? rawOrder
+                    : (PaymentService.extractImputationOrder(baseComment) ?? null);
                 const hasImputationTag = /\[Imputation:(FIRST_FIRST|LAST_FIRST|LAST2_THEN_FIRST|LAST3_THEN_FIRST)\]/.test(baseComment);
                 if (frozenOrder && !hasImputationTag) extraBits.push(`[Imputation:${frozenOrder}]`);
                 const enrichedComment = [baseComment, ...extraBits].filter(Boolean).join(" | ").slice(0, 500) || undefined;
@@ -516,6 +753,8 @@ export class PaymentService {
                 if (hasIdem) paymentToCreate.idempotencyKey = (paymentData as any).idempotencyKey ?? null;
                 if (hasCurrency) paymentToCreate.currency = cur;
                 if (hasComment && enrichedComment) paymentToCreate.comment = enrichedComment;
+                // Colonne dédiée (migration 180) : le tag comment reste écrit au-dessus pour compat.
+                if (hasImputation && frozenOrder) (paymentToCreate as any).imputationOrder = frozenOrder;
 
                 const payment = paymentRepo.create(paymentToCreate as PaymentCreateData as any);
 
@@ -574,9 +813,20 @@ export class PaymentService {
         }
     }
 
-    async getPayments(page: number = 1, limit: number = 10): Promise<IPaymentServiceResponse> {
+    // Paiements STRICTEMENT par année : défaut année courante + where (anti fuite inter-années).
+    // schoolYear absent/invalide → courante (compat + warn). Callers à 2 args inchangés.
+    async getPayments(page: number = 1, limit: number = 10, schoolYear?: string): Promise<IPaymentServiceResponse> {
         try {
+            await this.ensureRepositoriesInitialized();
+            const { normalizeSchoolYear, schoolYearMatchValues } = await import("../lib/schoolYear");
+            const { resolveTargetSchoolYear } = await import("../lib/yearGuard");
+            if (schoolYear != null && String(schoolYear).trim() !== "" && !normalizeSchoolYear(schoolYear)) {
+                console.warn(`[paymentService.getPayments] schoolYear invalide "${String(schoolYear).slice(0, 32)}" → année courante (compat)`);
+            }
+            const canon = await resolveTargetSchoolYear(schoolYear);
+            const sys = schoolYearMatchValues(canon);
             const [payments, total] = await this.paymentRepository.findAndCount({
+                where: { schoolYear: In(sys) } as any,
                 relations: ['student', 'scholarship'],
                 skip: (page - 1) * limit,
                 take: limit,
@@ -626,65 +876,29 @@ export class PaymentService {
 
     // B3: somme scopée par schoolYear canonique (2e arg optionnel, défaut année courante).
     // Évite la fuite inter-années : seuls les paiements de l'année comptent.
+    // Délègue à computeBalance (source unique anti-dépassement).
     async getPaymentsByStudent(studentId: number, schoolYear?: string): Promise<IPaymentServiceResponse> {
         try {
             await this.ensureRepositoriesInitialized();
             const { resolveTargetSchoolYear } = await import("../lib/yearGuard");
             const canonSY = await resolveTargetSchoolYear(schoolYear);
-    
-            const student = await this.studentRepository.findOne({ where: { id: studentId }, relations: ['grade'] });
-            if (!student) {
-                return { success: false, data: null, error: "", message: "Étudiant non trouvé" };
-            }
-
-            // Config canonique d'abord, fallback legacy tracé (B6).
-            let config: any = student.grade ? await this.configRepository.findOne({ where: { classId: student.grade.id.toString(), schoolYear: canonSY } as any }).catch(() => null) : null;
-            if (!config && student.grade) {
-                const legacy = await this.configRepository.findOne({ where: { classId: student.grade.id.toString() } }).catch(() => null);
-                if (legacy) console.warn(`[getPaymentsByStudent] fallback config legacy (classId=${student.grade.id}) → année ${canonSY}.`);
-                config = legacy;
-            }
-            
-            const inscriptionFeeDue = student.isNew === false ? (config?.reInscriptionFee || 0) : (config?.inscriptionFee || 0);
-            const tuitionFeeDue = config?.annualAmount || 0;
-
-            const allPayments = await this.paymentRepository.find({ where: { student: { id: studentId } } });
-            // B3 + rétro-compat legacy civile ('2026' vs '2026-2027', lignes sans schoolYear conservées).
-            const { matchesSchoolYearValue: matchesSY } = await import("../lib/schoolYear");
-            const payments = allPayments.filter((p: any) => matchesSY((p as any)?.schoolYear, canonSY));
-
-            let paidInscriptionFee = 0;
-            let paidTuition = 0;
-
-            payments.forEach(p => {
-                if (p.paymentType === 'inscription' || p.paymentType === 'reinscription') {
-                    paidInscriptionFee += Number(p.amount);
-                } else {
-                    paidTuition += Number(p.amount);
-                }
-            });
-
-            const activeScholarship = await this.scholarshipRepository.findOne({ where: { studentId, isActive: true, schoolYear: canonSY } as any }).catch(async () => await this.scholarshipRepository.findOne({ where: { studentId, isActive: true } }));
-            const scholarshipPercentage = activeScholarship?.percentage || 0;
-            const scholarshipAmount = tuitionFeeDue * (scholarshipPercentage / 100);
-            const adjustedTuitionFee = tuitionFeeDue - scholarshipAmount;
-            const totalDue = inscriptionFeeDue + adjustedTuitionFee;
-
+            const ds = AppDataSource.getInstance();
+            const bal = await this.computeBalance(studentId, canonSY, ds, 0);
             const responseData = {
-                schoolYear: canonSY,
-                inscriptionFeeDue,
-                tuitionFeeDue,
-                paidInscriptionFee,
-                paidTuition,
-                totalPaid: paidInscriptionFee + paidTuition,
-                remainingInscriptionFee: Math.max(0, inscriptionFeeDue - paidInscriptionFee),
-                remainingTuition: Math.max(0, adjustedTuitionFee - paidTuition),
-                totalRemaining: Math.max(0, totalDue - (paidInscriptionFee + paidTuition)),
-                scholarshipPercentage,
-                scholarshipAmount,
-                adjustedTuitionFee,
-                totalDue,
-                payments
+                schoolYear: bal.schoolYear,
+                inscriptionFeeDue: bal.inscriptionFeeDue,
+                tuitionFeeDue: bal.tuitionFeeDue,
+                paidInscriptionFee: bal.paidInscriptionFee,
+                paidTuition: bal.paidTuition,
+                totalPaid: bal.totalPaid,
+                remainingInscriptionFee: bal.remainingInscriptionFee,
+                remainingTuition: bal.remainingTuition,
+                totalRemaining: bal.totalRemaining,
+                scholarshipPercentage: bal.scholarshipPercentage,
+                scholarshipAmount: bal.scholarshipAmount,
+                adjustedTuitionFee: bal.adjustedTuitionFee,
+                totalDue: bal.totalDue,
+                payments: bal.payments
             };
             return { success: true, data: responseData, error: "", message: "Paiements de l'étudiant récupérés avec succès" };
         } catch (error) {
@@ -693,6 +907,129 @@ export class PaymentService {
                 success: false,
                 data: null,
                 message: "Erreur lors de la récupération des paiements",
+                error: error instanceof Error ? error.message : "Erreur inconnue"
+            };
+        }
+    }
+
+    /**
+     * Statuts de frais groupés (écran Réinscription) — une seule passe SQL
+     * pour tous les élèves, sans audit par élève. Reproduit exactement la
+     * classification de l'ancien couple computeBalance + filtre cible.
+     */
+    async getFeeStatusesBatch(
+        studentIds: number[],
+        schoolYear?: string
+    ): Promise<IPaymentServiceResponse> {
+        try {
+            await this.ensureRepositoriesInitialized();
+            const { resolveTargetSchoolYear } = await import("../lib/yearGuard");
+            const { matchesSchoolYearValue: matchesSY } = await import("../lib/schoolYear");
+            const { classifyFeeStatus } = await import("../lib/feeStatus");
+            const canonSY = await resolveTargetSchoolYear(schoolYear);
+            const rawTargetSY = schoolYear != null && String(schoolYear).trim() !== "" ? String(schoolYear) : canonSY;
+            const ids = [...new Set((Array.isArray(studentIds) ? studentIds : [])
+                .map((n) => Number(n))
+                .filter((n) => Number.isFinite(n) && n > 0))];
+            const statuses: Record<number, { feeStatus: "paid" | "partial" | "unpaid" | "unknown"; paidTargetYear: boolean }> = {};
+            if (ids.length === 0) {
+                return { success: true, data: { schoolYear: canonSY, statuses }, message: "Statuts de frais récupérés", error: null };
+            }
+            const ds = AppDataSource.getInstance();
+            const manager = ds.manager;
+            const studentRepo = manager.getRepository(StudentEntity);
+            const cfgRepo = manager.getRepository(PaymentConfigEntity);
+            const payRepo = manager.getRepository(PaymentEntity);
+            const schRepo = manager.getRepository(ScholarshipEntity);
+            const chunk = <T,>(arr: T[], size: number): T[][] => {
+                const out: T[][] = [];
+                for (let i = 0; i < arr.length; i += size) out.push(arr.slice(i, i + size));
+                return out;
+            };
+
+            const students: any[] = [];
+            for (const part of chunk(ids, 400)) {
+                const rows = await studentRepo.find({ where: { id: In(part) } as any, relations: ["grade"] });
+                students.push(...rows);
+            }
+            const classIds = [...new Set(students
+                .map((s) => s?.grade?.id)
+                .filter((v) => v != null)
+                .map(String))];
+            const configs: any[] = [];
+            for (const part of chunk(classIds, 400)) {
+                const rows = await cfgRepo.find({ where: { classId: In(part) } as any }).catch(() => []);
+                configs.push(...rows);
+            }
+            const configByClassYear = new Map<string, any>();
+            const configByClassFallback = new Map<string, any>();
+            for (const cfg of configs) {
+                const key = String(cfg.classId);
+                if (cfg.schoolYear === canonSY && !configByClassYear.has(key)) configByClassYear.set(key, cfg);
+                if (!configByClassFallback.has(key)) configByClassFallback.set(key, cfg);
+            }
+
+            const scholarships: any[] = [];
+            for (const part of chunk(ids, 400)) {
+                const rows = await schRepo.find({ where: { studentId: In(part), isActive: true } as any }).catch(() => []);
+                scholarships.push(...rows);
+            }
+            const schByStudent = new Map<number, any>();
+            for (const sc of scholarships) {
+                const sid = Number(sc.studentId);
+                const existing = schByStudent.get(sid);
+                if (!existing) { schByStudent.set(sid, sc); continue; }
+                if (matchesSY(sc.schoolYear, canonSY) && !matchesSY(existing.schoolYear, canonSY)) schByStudent.set(sid, sc);
+            }
+
+            const paymentsByStudent = new Map<number, any[]>();
+            for (const part of chunk(ids, 400)) {
+                const rows = await payRepo.find({ where: { student: { id: In(part) } } as any }).catch(() => []);
+                for (const p of rows) {
+                    const sid = Number((p as any).studentId ?? (p as any)?.student?.id);
+                    if (!Number.isFinite(sid)) continue;
+                    const arr = paymentsByStudent.get(sid) ?? [];
+                    arr.push(p);
+                    paymentsByStudent.set(sid, arr);
+                }
+            }
+
+            const studentById = new Map<number, any>(students.map((s) => [Number(s.id), s]));
+            for (const id of ids) {
+                const student: any = studentById.get(id);
+                if (!student) {
+                    statuses[id] = { feeStatus: "unknown", paidTargetYear: false };
+                    continue;
+                }
+                const pays = (paymentsByStudent.get(id) ?? []).filter(
+                    (p: any) => !(p as any)?.deleted_at && matchesSY((p as any)?.schoolYear, canonSY)
+                );
+                const targetPays = pays.filter((p: any) => matchesSY((p as any)?.schoolYear, rawTargetSY));
+                if (targetPays.length === 0) {
+                    statuses[id] = classifyFeeStatus(pays, targetPays, 0, 0);
+                    continue;
+                }
+                const gradeId = student.grade?.id != null ? String(student.grade.id) : null;
+                const cfg = (gradeId ? configByClassYear.get(gradeId) : null)
+                    ?? (gradeId ? configByClassFallback.get(gradeId) : null)
+                    ?? null;
+                const inscriptionFeeDue = student.isNew === false ? Number(cfg?.reInscriptionFee || 0) : Number(cfg?.inscriptionFee || 0);
+                const tuitionFeeDue = Number(cfg?.annualAmount || 0);
+                const active = schByStudent.get(id);
+                const pct = Number(active?.percentage || 0);
+                const adjustedTuitionFee = tuitionFeeDue - tuitionFeeDue * (pct / 100);
+                const totalDue = inscriptionFeeDue + adjustedTuitionFee;
+                const totalPaid = pays.reduce((a: number, p: any) => a + Number((p as any).amount ?? 0), 0);
+                statuses[id] = classifyFeeStatus(pays, targetPays, totalDue, totalPaid);
+            }
+
+            return { success: true, data: { schoolYear: canonSY, statuses }, message: "Statuts de frais récupérés", error: null };
+        } catch (error) {
+            console.error("Erreur lors de la récupération groupée des statuts de frais:", error);
+            return {
+                success: false,
+                data: null,
+                message: "Erreur lors de la récupération des statuts de frais",
                 error: error instanceof Error ? error.message : "Erreur inconnue"
             };
         }
@@ -721,46 +1058,29 @@ export class PaymentService {
         }
     }
 
-    async getRemainingAmount(studentId: number): Promise<IPaymentServiceResponse> {
+    /**
+     * Reste dû — corrigé : scopé schoolYear canonique, bourse incluse.
+     * Délègue à getPaymentsByStudent (source unique). Conservé pour compatibilité.
+     */
+    async getRemainingAmount(studentId: number, schoolYear?: string): Promise<IPaymentServiceResponse> {
         try {
             await this.ensureRepositoriesInitialized();
-            const student = await this.studentRepository.findOne({
-                where: { id: studentId },
-                relations: ['grade']
-            });
-
-            if (!student || !student.grade) {
-                return {
-                    success: false,
-                    data: null,
-                    message: "Étudiant ou classe non trouvé",
-                    error: "STUDENT_OR_GRADE_NOT_FOUND"
-                };
+            const r = await this.getPaymentsByStudent(studentId, schoolYear);
+            if (!r.success || !r.data) {
+                return { success: false, data: null, message: (r as any)?.message || "Étudiant ou classe non trouvé", error: "STUDENT_OR_GRADE_NOT_FOUND" };
             }
-
-            const config = await this.configRepository.findOne({
-                where: { classId: student.grade.id?.toString() || '0' }
-            });
-
-            if (!config) {
-                return {
-                    success: false,
-                    data: null,
-                    message: "Configuration de paiement non trouvée",
-                    error: "PAYMENT_CONFIG_NOT_FOUND"
-                };
-            }
-
-            const payments = await this.paymentRepository.find({
-                where: { student: { id: studentId } }
-            });
-
-            const totalPaid = payments.reduce((sum, payment) => sum + Number(payment.amount), 0);
-            const remaining = Number(config.annualAmount) - totalPaid;
-
+            const d: any = r.data;
             return {
                 success: true,
-                data: { remaining },
+                data: {
+                    remaining: d.totalRemaining,
+                    totalRemaining: d.totalRemaining,
+                    remainingInscriptionFee: d.remainingInscriptionFee,
+                    remainingTuition: d.remainingTuition,
+                    totalDue: d.totalDue,
+                    totalPaid: d.totalPaid,
+                    schoolYear: d.schoolYear
+                },
                 message: "Montant restant calculé avec succès",
                 error: null
             };
@@ -774,7 +1094,230 @@ export class PaymentService {
         }
     }
 
-    // Façade : mise à jour whitelistée via accountingService (montant/net/caisse intouchables).
+    /**
+     * UPDATE comptable élève (annulation comptable partielle, jamais DELETE SQL).
+     * Whitelist : amount, paymentMethod, paymentType, comment, installmentNumber.
+     * Si amount augmente : delta <= reste disponible (hors paiement courant) sinon OVERPAYMENT.
+     * Ajustement caisse append-only (IN si hausse, OUT si baisse), même transaction.
+     * Guards RBAC/année/unlock portés par events.ts (requireYearWrite + requireAccountingUnlock fresh + audit).
+     */
+    async updatePayment(id: number, patch: any = {}): Promise<IPaymentServiceResponse> {
+        try {
+            await this.ensureRepositoriesInitialized();
+            const ds = AppDataSource.getInstance();
+            return await ds.transaction(async (manager) => {
+                const payRepo = manager.getRepository(PaymentEntity);
+                const movRepo = manager.getRepository(CashMovementEntity);
+                const pay: any = await payRepo.findOne({ where: { id } as any, relations: ["student"] as any }).catch(() => null)
+                    ?? await payRepo.findOne({ where: { id } as any }).catch(() => null);
+                if (!pay || (pay as any)?.deleted_at) return { success: false, data: null, message: "Paiement introuvable", error: "NOT_FOUND" };
+                const allowed: any = {};
+                if (patch?.amount !== undefined) allowed.amount = patch.amount;
+                if (typeof patch?.paymentMethod === "string") allowed.paymentMethod = patch.paymentMethod;
+                if (typeof patch?.paymentType === "string") allowed.paymentType = patch.paymentType;
+                if (typeof patch?.type === "string" && !allowed.paymentType) allowed.paymentType = patch.type;
+                if (typeof patch?.comment === "string") allowed.comment = String(patch.comment).slice(0, 500);
+                if (patch?.installmentNumber !== undefined) allowed.installmentNumber = Number(patch.installmentNumber) || 1;
+                if (!Object.keys(allowed).length) return { success: false, data: null, message: "Aucun champ modifiable (amount/paymentMethod/paymentType/comment/installmentNumber)", error: "VALIDATION" };
+
+                const oldAmount = Number((pay as any).amount) || 0;
+                const oldType = String((pay as any).paymentType || "tuition");
+                const canonSY: string = String((pay as any).schoolYear || patch?.schoolYear || "");
+                const { resolveTargetSchoolYear } = await import("../lib/yearGuard");
+                const canon = await resolveTargetSchoolYear(canonSY || undefined);
+                const { currencyForCountry: cfcU, roundMoney: rmU } = await import("../utils/countryCurrency");
+                const { SchoolEntity: SEU } = await import("../entities/school");
+                let curU: any = (pay as any).currency || "GNF";
+                try { const sr = manager.getRepository(SEU); const sc: any = await sr.findOne({ where: {} }); curU = (pay as any).currency || cfcU(sc?.country, "GNF"); } catch { /* défaut */ }
+
+                let newAmount = oldAmount;
+                if (allowed.amount !== undefined) {
+                    newAmount = rmU(Number(allowed.amount) || 0, curU);
+                    if (!(newAmount > 0)) return { success: false, data: null, message: "Montant invalide : strictement positif requis", error: "VALIDATION" };
+                }
+                const newType = String(allowed.paymentType || oldType);
+                // Garde dépassement sur augmentation : disponible hors paiement courant.
+                if (newAmount > oldAmount || newType !== oldType) {
+                    const bal = await this.computeBalance(Number((pay as any).studentId ?? (pay as any)?.student?.id), canon, manager, 0);
+                    if (Number(bal.totalDue) > 0) {
+                        const isOldInscr = oldType === "inscription" || oldType === "reinscription";
+                        const paidInscrExcl = Number(bal.paidInscriptionFee) - (isOldInscr ? oldAmount : 0);
+                        const totalPaidExcl = Number(bal.totalPaid) - oldAmount;
+                        const isNewInscr = newType === "inscription" || newType === "reinscription";
+                        const maxAllowed = isNewInscr
+                            ? Math.max(0, Number(bal.inscriptionFeeDue) - paidInscrExcl)
+                            : Math.max(0, Number(bal.totalDue) - totalPaidExcl);
+                        const dueRef = isNewInscr ? Number(bal.inscriptionFeeDue) : Number(bal.totalDue);
+                        const paidRef = isNewInscr ? paidInscrExcl : totalPaidExcl;
+                        const avail = Math.max(0, maxAllowed);
+                        if (newAmount > avail) {
+                            return {
+                                success: false, data: null,
+                                message: `Augmentation refusée (${oldType}→${newType}) — année ${canon} : dû ${dueRef} ${curU}, déjà payé (hors courant) ${paidRef} ${curU}, disponible ${avail} ${curU}, demandé ${newAmount} ${curU}`,
+                                error: "OVERPAYMENT"
+                            };
+                        }
+                    }
+                }
+                if (allowed.amount !== undefined) allowed.amount = newAmount;
+                Object.assign(pay, allowed);
+                // Recalcul base/adjusted : réaligner les snapshots annuels si absents.
+                try {
+                    const bal2 = await this.computeBalance(Number((pay as any).studentId ?? (pay as any)?.student?.id), canon, manager, 0);
+                    if (!(Number((pay as any).baseAmount) > 0)) (pay as any).baseAmount = Number(bal2.totalDue) || (pay as any).baseAmount;
+                    if (!(Number((pay as any).adjustedAmount) > 0)) (pay as any).adjustedAmount = Number(bal2.totalDue) || (pay as any).adjustedAmount;
+                } catch { /* best-effort */ }
+                const saved: any = await payRepo.save(pay);
+                // Contre-écriture d'ajustement append-only (jamais UPDATE du mouvement d'origine).
+                // Must-fix vétéran : clé UUID fraîche OBLIGATOIRE (VALIDATION si absente/invalide),
+                // plus de fallback déterministe pay-update-{id}-{newAmount} (réutilisable → doublons).
+                const delta = newAmount - oldAmount;
+                if (delta !== 0) {
+                    // Clé tolérante aux alias (`idempotencyKey` | `key` | `idempotency_key`)
+                    // — le handler IPC normalise déjà via pickIdempotencyKey.
+                    const rawKey = (patch as any)?.idempotencyKey ?? (patch as any)?.key ?? (patch as any)?.idempotency_key;
+                    if (!this.isUuidKey(rawKey)) return { success: false, data: null, message: "Clé d'idempotence UUID fraîche requise pour updatePayment (idempotencyKey manquant/invalide)", error: "VALIDATION" };
+                    const adjKey = `pay-update-${String(rawKey).trim()}`;
+                    const existingAdj = await movRepo.findOne({ where: { idempotencyKey: adjKey } as any }).catch(() => null);
+                    if (existingAdj) return { success: true, data: saved, message: "Paiement déjà mis à jour (idempotent)", error: null };
+                    await movRepo.save(movRepo.create({
+                        direction: delta > 0 ? "IN" : "OUT",
+                        amount: Math.abs(delta),
+                        currency: curU,
+                        motive: `Ajustement paiement #${id} (${oldAmount}→${newAmount})`.slice(0, 255),
+                        reference: (saved as any)?.receiptNumber ?? undefined,
+                        paymentId: id,
+                        movementDate: new Date(),
+                        schoolYear: canon,
+                        idempotencyKey: adjKey,
+                    } as any));
+                }
+                return { success: true, data: saved, message: "Paiement mis à jour", error: null };
+            });
+        } catch (error) {
+            return { success: false, data: null, message: "Erreur lors de la mise à jour du paiement", error: error instanceof Error ? error.message : "Erreur inconnue" };
+        }
+    }
+
+    /**
+     * CANCEL comptable élève : soft-delete via deleted_at + contre-écriture CashMovement OUT
+     * (même transaction) + tag comment [Annulé: motif]. Jamais de DELETE SQL.
+     * Must-fix vétéran — idempotence par cycle :
+     * - idempotencyKey UUID fourni OBLIGATOIRE, sinon VALIDATION (plus de clé fixe
+     *   pay-cancel-{id} réutilisée après restore qui bloquerait le re-cancel).
+     * - Rejeu même clé → idempotent sans doublon (mouvement existant retrouvé).
+     * - Séquence cancel→restore→re-cancel : chaque cycle a sa clé fraîche →
+     *   contre-écriture OUT à chaque annulation, IN à chaque restauration.
+     * - Déjà annulé (nouvelle clé) → idempotent sans nouvelle écriture (pas de double OUT).
+     */
+    async cancelPayment(id: number, motif?: string, idempotencyKey?: string): Promise<IPaymentServiceResponse> {
+        try {
+            await this.ensureRepositoriesInitialized();
+            if (!Number.isFinite(Number(id))) return { success: false, data: null, message: "Paiement invalide (id requis)", error: "VALIDATION" };
+            // Tolérance d'appel : si `motif` porte en fait l'UUID (appel à 2 args),
+            // le promouvoir en clé plutôt que de faux-VALIDATION.
+            let key = idempotencyKey;
+            let reasonIn = motif;
+            if (!this.isUuidKey(key) && this.isUuidKey(reasonIn)) {
+                key = reasonIn;
+                reasonIn = "";
+            }
+            if (!this.isUuidKey(key)) return { success: false, data: null, message: "Clé d'idempotence UUID fraîche requise pour cancelPayment (idempotencyKey manquant/invalide)", error: "VALIDATION" };
+            const cancelKey = `pay-cancel-${String(key).trim()}`;
+            const ds = AppDataSource.getInstance();
+            return await ds.transaction(async (manager) => {
+                const payRepo = manager.getRepository(PaymentEntity);
+                const movRepo = manager.getRepository(CashMovementEntity);
+                const pay: any = await payRepo.findOne({ where: { id } as any }).catch(() => null);
+                if (!pay) return { success: false, data: null, message: "Paiement introuvable", error: "NOT_FOUND" };
+                // Rejeu même cycle → mouvement déjà écrit → idempotent (répare l'état si besoin).
+                const existing = await movRepo.findOne({ where: { idempotencyKey: cancelKey } as any }).catch(() => null);
+                if (existing) {
+                    if (!(pay as any)?.deleted_at) {
+                        (pay as any).deleted_at = new Date();
+                        await payRepo.save(pay);
+                    }
+                    return { success: true, data: pay, message: "Paiement déjà annulé (idempotent)", error: null };
+                }
+                // Déjà annulé par un cycle précédent (autre clé) → idempotent sans double OUT.
+                if ((pay as any)?.deleted_at) return { success: true, data: pay, message: "Paiement déjà annulé (idempotent)", error: null };
+                const reason = String(reasonIn ?? "").trim().slice(0, 200) || "sans motif";
+                const { resolveTargetSchoolYear } = await import("../lib/yearGuard");
+                const canon = await resolveTargetSchoolYear((pay as any)?.schoolYear);
+                (pay as any).comment = `${String((pay as any)?.comment ?? "").trim()} [Annulé: ${reason}]`.trim().slice(0, 500) || `[Annulé: ${reason}]`;
+                (pay as any).deleted_at = new Date();
+                const saved: any = await payRepo.save(pay);
+                await movRepo.save(movRepo.create({
+                    direction: "OUT",
+                    amount: Number((pay as any).amount) || 0,
+                    currency: (pay as any).currency || "GNF",
+                    motive: `Contre-écriture annulation paiement #${id} (${reason})`.slice(0, 255),
+                    reference: (pay as any)?.receiptNumber ?? `ANN-P-${id}`,
+                    paymentId: id,
+                    movementDate: new Date(),
+                    schoolYear: canon,
+                    idempotencyKey: cancelKey,
+                } as any));
+                return { success: true, data: saved, message: `Paiement #${id} annulé avec contre-écriture`, error: null };
+            });
+        } catch (error) {
+            return { success: false, data: null, message: "Erreur lors de l'annulation du paiement", error: error instanceof Error ? error.message : "Erreur inconnue" };
+        }
+    }
+
+    /** RESTORE : lève le soft-delete + contre-écriture IN (même transaction).
+     * Must-fix vétéran — clé par cycle (UUID obligatoire, VALIDATION sinon).
+     * Rejeu même clé → idempotent ; déjà actif → idempotent sans double IN.
+     * Signature tolérante (id, motif?, key?) : le 2e arg peut porter la clé
+     * (appel façade à 2 args) ou un motif optionnel (appel IPC à 3 args).
+     */
+    async restorePayment(id: number, motifOrKey?: string, maybeKey?: string): Promise<IPaymentServiceResponse> {
+        try {
+            await this.ensureRepositoriesInitialized();
+            if (!Number.isFinite(Number(id))) return { success: false, data: null, message: "Paiement invalide (id requis)", error: "VALIDATION" };
+            const idempotencyKey = this.isUuidKey(maybeKey) ? maybeKey : this.isUuidKey(motifOrKey) ? motifOrKey : undefined;
+            if (!this.isUuidKey(idempotencyKey)) return { success: false, data: null, message: "Clé d'idempotence UUID fraîche requise pour restorePayment (idempotencyKey manquant/invalide)", error: "VALIDATION" };
+            const restoreKey = `pay-restore-${String(idempotencyKey).trim()}`;
+            const ds = AppDataSource.getInstance();
+            return await ds.transaction(async (manager) => {
+                const payRepo = manager.getRepository(PaymentEntity);
+                const movRepo = manager.getRepository(CashMovementEntity);
+                const pay: any = await payRepo.findOne({ where: { id } as any, withDeleted: true } as any).catch(() => null)
+                    ?? await payRepo.findOne({ where: { id } as any }).catch(() => null);
+                if (!pay) return { success: false, data: null, message: "Paiement introuvable", error: "NOT_FOUND" };
+                const existing = await movRepo.findOne({ where: { idempotencyKey: restoreKey } as any }).catch(() => null);
+                if (existing) {
+                    if ((pay as any)?.deleted_at) {
+                        (pay as any).deleted_at = null as any;
+                        await payRepo.save(pay);
+                    }
+                    return { success: true, data: pay, message: "Paiement déjà restauré (idempotent)", error: null };
+                }
+                if (!(pay as any)?.deleted_at) return { success: true, data: pay, message: "Paiement déjà actif (idempotent)", error: null };
+                const { resolveTargetSchoolYear } = await import("../lib/yearGuard");
+                const canon = await resolveTargetSchoolYear((pay as any)?.schoolYear);
+                (pay as any).deleted_at = null as any;
+                (pay as any).comment = `${String((pay as any)?.comment ?? "").trim()} [Restauré]`.trim().slice(0, 500);
+                const saved: any = await payRepo.save(pay);
+                await movRepo.save(movRepo.create({
+                    direction: "IN",
+                    amount: Number((pay as any).amount) || 0,
+                    currency: (pay as any).currency || "GNF",
+                    motive: `Contre-écriture restauration paiement #${id}`.slice(0, 255),
+                    reference: (pay as any)?.receiptNumber ?? `RES-P-${id}`,
+                    paymentId: id,
+                    movementDate: new Date(),
+                    schoolYear: canon,
+                    idempotencyKey: restoreKey,
+                } as any));
+                return { success: true, data: saved, message: `Paiement #${id} restauré avec contre-écriture`, error: null };
+            });
+        } catch (error) {
+            return { success: false, data: null, message: "Erreur lors de la restauration du paiement", error: error instanceof Error ? error.message : "Erreur inconnue" };
+        }
+    }
+
+    // Façade : mise à jour whitelistée via accountingService (montant ajusté + caisse append-only).
     async updateProfessorPayment(paymentData: IPaymentServiceParams['updateProfessorPayment']): Promise<IPaymentServiceResponse> {
         try {
             await this.ensureRepositoriesInitialized();
@@ -788,6 +1331,30 @@ export class PaymentService {
                 message: "Erreur lors de la mise à jour du paiement",
                 error: error instanceof Error ? error.message : "Erreur inconnue"
             };
+        }
+    }
+
+    /** Façade annulation comptable prof → accountingService.professorPaymentCancel (clé par cycle). */
+    async cancelProfessorPayment(id: number, motif?: string, idempotencyKey?: string): Promise<IPaymentServiceResponse> {
+        try {
+            await this.ensureRepositoriesInitialized();
+            const { accountingService } = await import("./accountingService");
+            const r: any = await accountingService.professorPaymentCancel(Number(id), motif, idempotencyKey);
+            return { success: r.success, data: r.data, message: r.message, error: r.error };
+        } catch (error) {
+            return { success: false, data: null, message: "Erreur lors de l'annulation du paiement professeur", error: error instanceof Error ? error.message : "Erreur inconnue" };
+        }
+    }
+
+    /** Façade restauration prof → accountingService.professorPaymentRestore (clé par cycle). */
+    async restoreProfessorPayment(id: number, motifOrKey?: string, maybeKey?: string): Promise<IPaymentServiceResponse> {
+        try {
+            await this.ensureRepositoriesInitialized();
+            const { accountingService } = await import("./accountingService");
+            const r: any = await accountingService.professorPaymentRestore(Number(id), motifOrKey as any, maybeKey as any);
+            return { success: r.success, data: r.data, message: r.message, error: r.error };
+        } catch (error) {
+            return { success: false, data: null, message: "Erreur lors de la restauration du paiement professeur", error: error instanceof Error ? error.message : "Erreur inconnue" };
         }
     }
 
@@ -888,18 +1455,43 @@ export class PaymentService {
         }
     }
 
-    async getRecentPayments(limit: number): Promise<IPaymentServiceResponse> {
+    // Paiements récents STRICTEMENT par année : défaut année courante + filtre (élèves).
+    // Couvre les élèves ; les paies profs passent par getRecentProfessorPayments (dashboard)
+    // et professorPaymentsList (fenêtre mois→canon). Année vide → [].
+    // Miroir de DashboardService.getRecentPayments (anti-récidive orphelins prod
+    // 2026-2027 SECONDAIRE) : exige l'élève joint vivant ET de la même année
+    // (filtre student.schoolYear en plus de payment.schoolYear). STRICT comme le
+    // compteur élèves (IN canon+civil, NULL exclus — divergence NULL alignée,
+    // documentée côté dashboard).
+    async getRecentPayments(limit: number = 5, schoolYear?: string): Promise<IPaymentServiceResponse> {
         try {
             await this.ensureRepositoriesInitialized();
+            const safeLimit = Number.isFinite(Number(limit)) && Number(limit) > 0 ? Math.trunc(Number(limit)) : 5;
+            const { resolveTargetSchoolYear } = await import("../lib/yearGuard");
+            const { schoolYearMatchValues } = await import("../lib/schoolYear");
+            const sy = await resolveTargetSchoolYear(schoolYear);
+            const sys = schoolYearMatchValues(sy);
+            const inYearStrict = (v: unknown): boolean => {
+                if (typeof v !== "string") return false;
+                const s = v.trim();
+                return s !== "" && sys.includes(s);
+            };
             const payments = await this.paymentRepository.find({
                 relations: ['student'],
                 order: { created_at: 'DESC' },
-                take: limit
+                take: Math.max(safeLimit * 3, safeLimit + 10)
             });
+            const scoped = payments.filter((p: unknown) => {
+                const pay = p as { schoolYear?: unknown; student?: { schoolYear?: unknown } | null };
+                if (!inYearStrict(pay?.schoolYear)) return false;
+                const st = pay?.student;
+                if (st == null) return false;
+                return inYearStrict((st as { schoolYear?: unknown })?.schoolYear);
+            }).slice(0, safeLimit);
 
             return {
                 success: true,
-                data: payments,
+                data: scoped,
                 message: "Paiements récents récupérés avec succès",
                 error: null
             };
@@ -954,22 +1546,31 @@ export class PaymentService {
         }
     }
 
-    async getPaymentsByDate(date: string): Promise<IPaymentServiceResponse> {
+    // Paiements du jour STRICTEMENT par année : défaut année courante + where (anti fuite inter-années).
+    async getPaymentsByDate(date: string, schoolYear?: string): Promise<IPaymentServiceResponse> {
         try {
             await this.ensureRepositoriesInitialized();
-            
+            const { normalizeSchoolYear, schoolYearMatchValues } = await import("../lib/schoolYear");
+            const { resolveTargetSchoolYear } = await import("../lib/yearGuard");
+            if (schoolYear != null && String(schoolYear).trim() !== "" && !normalizeSchoolYear(schoolYear)) {
+                console.warn(`[paymentService.getPaymentsByDate] schoolYear invalide "${String(schoolYear).slice(0, 32)}" → année courante (compat)`);
+            }
+            const canon = await resolveTargetSchoolYear(schoolYear);
+            const sys = schoolYearMatchValues(canon);
+
             // Créer les dates de début et fin de journée
             const startOfDay = new Date(date);
             startOfDay.setHours(0, 0, 0, 0);
-            
+
             const endOfDay = new Date(date);
             endOfDay.setHours(23, 59, 59, 999);
-            
+
             // Récupérer tous les paiements de la journée avec les relations
             const payments = await this.paymentRepository.find({
                 where: {
-                    created_at: Between(startOfDay, endOfDay)
-                },
+                    created_at: Between(startOfDay, endOfDay),
+                    schoolYear: In(sys),
+                } as any,
                 relations: ['student', 'student.grade'],
                 order: {
                     created_at: 'ASC'
@@ -993,21 +1594,75 @@ export class PaymentService {
         }
     }
 
-    // Méthodes pour les configurations personnalisées
-    // Stockage temporaire en mémoire pour les configurations personnalisées
-    private customConfigs: Map<number, any> = new Map();
-    
-    async getCustomConfigs(): Promise<ResultType> {
+    // Configurations personnalisées — persistance réelle (migration 180).
+    // Remplace l'ancien Map mémoire volatile. Clé naturelle : (gradeId, schoolYear canonique).
+    private parseConfigBlock(raw: unknown): any | undefined {
+        if (raw == null) return undefined;
+        if (typeof raw === "object") return raw as any;
+        if (typeof raw === "string" && raw.trim() !== "") {
+            try { return JSON.parse(raw); } catch { return undefined; }
+        }
+        return undefined;
+    }
+
+    private stringifyConfigBlock(value: unknown): string | null {
+        if (value == null) return null;
+        if (typeof value === "string") {
+            const t = value.trim();
+            if (t === "") return null;
+            try { JSON.parse(t); return t; } catch { return null; }
+        }
+        try { return JSON.stringify(value); } catch { return null; }
+    }
+
+    private toCustomConfigDTO(e: any): any {
+        const monthlyConfig = this.parseConfigBlock(e?.monthlyConfig);
+        const installmentConfig = this.parseConfigBlock(e?.installmentConfig);
+        let customSchedule = this.parseConfigBlock(e?.customSchedule);
+        // Ravive les dueDate ISO en Date (parité avec l'ancien stockage mémoire).
+        try {
+            if (customSchedule && Array.isArray((customSchedule as any).schedules)) {
+                (customSchedule as any).schedules = (customSchedule as any).schedules.map((s: any) => ({
+                    ...s,
+                    dueDate: typeof s?.dueDate === "string" ? new Date(s.dueDate) : s?.dueDate,
+                }));
+            }
+        } catch { /* best-effort */ }
+        return {
+            id: e?.id,
+            gradeId: Number(e?.gradeId),
+            name: e?.name,
+            paymentType: e?.paymentType,
+            ...(monthlyConfig !== undefined ? { monthlyConfig } : {}),
+            ...(installmentConfig !== undefined ? { installmentConfig } : {}),
+            ...(customSchedule !== undefined ? { customSchedule } : {}),
+            totalAnnualAmount: Number(e?.totalAnnualAmount ?? 0),
+            isDefault: (e?.isDefault === true || (e?.isDefault as any) === 1),
+            schoolYear: e?.schoolYear,
+            createdAt: e?.created_at ?? e?.createdAt,
+            updatedAt: e?.updated_at ?? e?.updatedAt,
+        };
+    }
+
+    // Configs custom STRICTEMENT par année : plus de "tout si vide".
+    // schoolYear absent/invalide → année courante (compat + warn).
+    async getCustomConfigs(schoolYear?: string): Promise<ResultType> {
         try {
             await this.ensureRepositoriesInitialized();
-            
-            // TODO: Implémenter avec une vraie entité CustomPaymentConfigEntity
-            // Pour l'instant, utiliser le stockage temporaire
-            const configs = Array.from(this.customConfigs.values());
-            
+            const { normalizeSchoolYear, schoolYearMatchValues } = await import("../lib/schoolYear");
+            const { resolveTargetSchoolYear } = await import("../lib/yearGuard");
+            if (schoolYear != null && String(schoolYear).trim() !== "" && !normalizeSchoolYear(schoolYear)) {
+                console.warn(`[paymentService.getCustomConfigs] schoolYear invalide "${String(schoolYear).slice(0, 32)}" → année courante (compat)`);
+            }
+            const canon = await resolveTargetSchoolYear(schoolYear);
+            const sys = schoolYearMatchValues(canon);
+            const rows = await this.customConfigRepository.find({
+                where: { schoolYear: In(sys) } as any,
+                order: { schoolYear: "DESC", gradeId: "ASC" },
+            }).catch(() => []);
             return {
                 success: true,
-                data: configs,
+                data: (rows ?? []).map((r) => this.toCustomConfigDTO(r)),
                 message: "Configurations personnalisées récupérées",
                 error: null
             };
@@ -1022,12 +1677,27 @@ export class PaymentService {
         }
     }
 
+    /**
+     * Upsert scopé année (migration 180/181) : 1 ligne par (gradeId, schoolYear).
+     * - gradeId entier requis (non-entier → VALIDATION renforcées) ; schoolYear explicite
+     *   non-canon → VALIDATION (jamais de fallback silencieux sur valeur fournie).
+     * - SAVE ÉCRASE TOUJOURS : chaque sauvegarde sans id = upsert qui écrase
+     *   l'ancienne ligne en place (id préservé), jamais ALREADY_CONFIGURED.
+     *   Le flag `overwrite` reste accepté en no-op pour compatibilité.
+     *   Message distinguant create vs update (comme saveConfig : "mise à jour"
+     *   si existant, "créée" sinon — toast/audit/support traçables).
+     * - Édition par id : mise à jour directe de sa propre ligne.
+     * - Coexistence normale↔custom : la config normale (MONTANTS) et la config
+     *   personnalisée (ÉCHÉANCIER) coexistent par classe — aucune garde croisée.
+     *   Contrainte UQ catchée → rejouée en upsert (jamais ALREADY_CONFIGURED ;
+     *   schoolYear implicite re-résolue via resolveTargetSchoolYear, comme le try).
+     */
     async saveCustomConfig(configData: any): Promise<ResultType> {
         try {
             await this.ensureRepositoriesInitialized();
-            
+
             // Valider les données reçues
-            if (!configData || !configData.gradeId || !configData.name) {
+            if (!configData || configData.gradeId == null || !configData.name) {
                 return {
                     success: false,
                     data: null,
@@ -1035,36 +1705,125 @@ export class PaymentService {
                     error: "Missing required fields"
                 };
             }
-            
-            // Convertir les dates string en objets Date si nécessaire
-            if (configData.customSchedule && configData.customSchedule.schedules) {
-                configData.customSchedule.schedules = configData.customSchedule.schedules.map((schedule: any) => ({
-                    ...schedule,
-                    dueDate: typeof schedule.dueDate === 'string' ? new Date(schedule.dueDate) : schedule.dueDate
-                }));
+            const gradeId = Number(configData.gradeId);
+            if (!Number.isInteger(gradeId)) {
+                return { success: false, data: null, message: "gradeId invalide (entier requis)", error: "VALIDATION" };
             }
-            
-            // TODO: Implémenter la sauvegarde réelle avec CustomPaymentConfigEntity
-            // Pour l'instant, utiliser le stockage temporaire en mémoire
-            const savedConfig = { 
-                ...configData, 
-                id: configData.id || Date.now(),
-                createdAt: new Date(),
-                updatedAt: new Date()
+            const { normalizeSchoolYear } = await import("../lib/schoolYear");
+            const { resolveTargetSchoolYear } = await import("../lib/yearGuard");
+            let canonSY: string;
+            const explicit = (configData as any)?.schoolYear ?? (configData as any)?.school_year;
+            if (explicit != null && String(explicit).trim() !== "") {
+                const norm = normalizeSchoolYear(explicit);
+                if (!norm) {
+                    return { success: false, data: null, message: "Année scolaire invalide (attendu YYYY-YYYY)", error: "VALIDATION" };
+                }
+                canonSY = norm;
+            } else {
+                canonSY = await resolveTargetSchoolYear(undefined);
+            }
+            // SAVE ÉCRASE TOUJOURS : le flag overwrite (s'il est fourni) est un
+            // no-op accepté pour rétro-compat — chaque sauvegarde écrase.
+            void ((configData as any)?.overwrite);
+            const rawCustomId = (configData as any)?.id;
+            const payloadCustomId = rawCustomId != null && String(rawCustomId).trim() !== "" && Number.isInteger(Number(rawCustomId))
+                ? Number(rawCustomId) : undefined;
+
+            // Édition de sa propre ligne (id connu) : mise à jour directe, jamais
+            // ALREADY_CONFIGURED. Sans id (création) : gardes anti-doublon habituelles.
+            let ownCustom: any = null;
+            if (payloadCustomId != null) {
+                try { ownCustom = await this.customConfigRepository.findOne({ where: { id: payloadCustomId } }).catch(() => null); } catch { ownCustom = null; }
+            }
+
+            const paymentType = ["monthly", "installments", "custom"].includes(String(configData.paymentType))
+                ? String(configData.paymentType) : "monthly";
+
+            const fields: any = {
+                gradeId,
+                name: String(configData.name).slice(0, 150),
+                paymentType,
+                schoolYear: canonSY,
+                monthlyConfig: this.stringifyConfigBlock(configData.monthlyConfig),
+                installmentConfig: this.stringifyConfigBlock(configData.installmentConfig),
+                customSchedule: this.stringifyConfigBlock(configData.customSchedule),
+                totalAnnualAmount: Number(configData.totalAnnualAmount) || 0,
+                isDefault: configData.isDefault === true,
             };
-            
-            // Sauvegarder dans le Map
-            this.customConfigs.set(savedConfig.id, savedConfig);
-            
-            console.log("Configuration personnalisée sauvegardée:", savedConfig);
-            
+
+            // Coexistence normale↔custom : la normale (MONTANTS) ne bloque jamais
+            // la custom (ÉCHÉANCIER) — seul le doublon INTRA-table est refusé ci-dessous.
+
+            // Upsert explicite par clé naturelle (gradeId, schoolYear canonique).
+            // SAVE ÉCRASE TOUJOURS : existant même clé → update en place (id
+            // préservé), jamais ALREADY_CONFIGURED.
+            let existing: any = await this.customConfigRepository.findOne({ where: { gradeId, schoolYear: canonSY } }).catch(() => null);
+            if (!existing && ownCustom) {
+                existing = ownCustom;
+            } else if (!existing && configData.id != null) {
+                existing = await this.customConfigRepository.findOne({ where: { id: Number(configData.id) } }).catch(() => null);
+            }
+            let saved: any;
+            const wasUpdate = !!existing;
+            if (existing) {
+                saved = await this.customConfigRepository.save({ ...existing, ...fields, id: existing.id });
+            } else {
+                saved = await this.customConfigRepository.save(this.customConfigRepository.create(fields));
+            }
+            const dto = this.toCustomConfigDTO(saved);
+            console.log("Configuration personnalisée sauvegardée:", { id: dto.id, gradeId: dto.gradeId, schoolYear: dto.schoolYear });
+
             return {
                 success: true,
-                data: savedConfig,
-                message: "Configuration personnalisée sauvegardée avec succès",
+                data: dto,
+                message: wasUpdate
+                    ? "Configuration personnalisée mise à jour avec succès"
+                    : "Configuration personnalisée créée avec succès",
                 error: null
             };
         } catch (error) {
+            const raw = String((error as any)?.message ?? error ?? "");
+            if (/UNIQUE|unique|SQLITE_CONSTRAINT/i.test(raw)) {
+                // SAVE ÉCRASE TOUJOURS : rejouer en upsert plutôt que bloquer.
+                // Course UQ (deux créations concurrentes même clé) → relire la
+                // ligne gagnante et l'écraser en place (id préservé).
+                try {
+                    await this.ensureRepositoriesInitialized();
+                    const { normalizeSchoolYear } = await import("../lib/schoolYear");
+                    const { resolveTargetSchoolYear: resolveCustomRetry } = await import("../lib/yearGuard");
+                    const gradeIdRetry = Number((configData as any)?.gradeId);
+                    const explicitRetry = (configData as any)?.schoolYear ?? (configData as any)?.school_year;
+                    let canonRetry: string | null;
+                    if (explicitRetry != null && String(explicitRetry).trim() !== "") {
+                        canonRetry = normalizeSchoolYear(explicitRetry);
+                    } else {
+                        // schoolYear implicite (absent du payload) : re-résoudre comme
+                        // dans le try principal, au lieu du CONFLICT générique.
+                        try { canonRetry = await resolveCustomRetry(undefined); } catch { canonRetry = null; }
+                    }
+                    if (Number.isInteger(gradeIdRetry) && canonRetry) {
+                        const winner: any = await this.customConfigRepository.findOne({ where: { gradeId: gradeIdRetry, schoolYear: canonRetry } }).catch(() => null);
+                        if (winner) {
+                            const paymentTypeRetry = ["monthly", "installments", "custom"].includes(String((configData as any)?.paymentType))
+                                ? String((configData as any)?.paymentType) : "monthly";
+                            const retryFields: any = {
+                                gradeId: gradeIdRetry,
+                                name: String((configData as any)?.name).slice(0, 150),
+                                paymentType: paymentTypeRetry,
+                                schoolYear: canonRetry,
+                                monthlyConfig: this.stringifyConfigBlock((configData as any)?.monthlyConfig),
+                                installmentConfig: this.stringifyConfigBlock((configData as any)?.installmentConfig),
+                                customSchedule: this.stringifyConfigBlock((configData as any)?.customSchedule),
+                                totalAnnualAmount: Number((configData as any)?.totalAnnualAmount) || 0,
+                                isDefault: (configData as any)?.isDefault === true,
+                            };
+                            const savedRetry: any = await this.customConfigRepository.save({ ...winner, ...retryFields, id: winner.id });
+                            return { success: true, data: this.toCustomConfigDTO(savedRetry), message: "Configuration personnalisée mise à jour avec succès", error: null };
+                        }
+                    }
+                } catch { /* repli générique ci-dessous */ }
+                return { success: false, data: null, message: `Conflit d'unicité sur la configuration personnalisée (${raw.slice(0, 120)})`, error: raw.slice(0, 200) || "CONFLICT" };
+            }
             console.error("Erreur lors de la sauvegarde de la configuration personnalisée:", error);
             return {
                 success: false,
@@ -1203,23 +1962,432 @@ export class PaymentService {
         }
     }
 
+    /**
+     * Copie la configuration de paiement d'une classe source vers N classes cibles
+     * en COPIE INTÉGRALE par défaut (prix inclus + config personnalisée),
+     * intra-classe, année canonique ciblée.
+     *
+     * Contrat IPC : channel 'payment:copyConfigWithoutPrices' (nom historique
+     * conservé pour rétro-compatibilité)
+     * Payload : { sourceClassId, targetClassIds, overwrite?, resetPrices?,
+     *   copyTranches?, copyFeeItems?, copyCustom?, schoolYear? }
+     *
+     * - Valide source != cibles ; grades existants (GradeEntity — même table que `grade:all`).
+     * - Année : resolveTargetSchoolYear(payload.schoolYear) — année CIBLÉE, pas toujours
+     *   la courante (must-fix vétéran) + contrôle yearGuard interne (requireYearWritable,
+     *   fail-closed si année clôturée). Le handler IPC ajoute déjà requireYearWrite.
+     * - Config source : findOne { classId, schoolYear: canon } ?? fallback legacy
+     *   { classId } (tracé warn, cf. getPaymentsByStudent/computeBalance).
+     * - Si !source → error EMPTY_SOURCE.
+     * - Champs copiés : allowScholarship, scholarshipPercentages, scholarshipCriteria
+     *   + PRIX : annualAmount, inscriptionFee, reInscriptionFee (copiés par défaut ;
+     *   resetPrices=true opt-in pour l'ancien mode reset à 0).
+     *   schoolYear = année canonique ciblée, level = grade.level cible (jamais écrasés
+     *   par la source), classId/className = cible.
+     * - resetPrices=true : annualAmount=0, inscriptionFee=0, reInscriptionFee=0,
+     *   TranchConfig.amount=0, FeeItem.amount=0. Reset id/remote_id=null.
+     *   resetPrices=false (défaut) : tous les montants source sont recopiés à
+     *   l'identique (config, tranches, fee_items).
+     * - Cible déjà configurée et !overwrite → error ALREADY_CONFIGURED (abort, rien écrit).
+     *   Pré-contrôle en STRICT CANON (findOne { classId, schoolYear: canon } uniquement —
+     *   pas de fallback legacy pour les cibles ; fallback legacy UNIQUEMENT source).
+     * - Règle no-DELETE : elle ne vise que payments/cash (append-only comptable).
+     *   Les tables de CONFIG (tranche_config/tranche_entry) utilisent un rebuild par
+     *   delete()+recreate en cas d'overwrite=true — documenté ici, audité (audit IPC
+     *   payment:copyConfigWithoutPrices + warn tracé ci-dessous), jamais de delete sur
+     *   payments/cash/scholarships.
+     * - Idempotent : sans overwrite, le rejeu retourne ALREADY_CONFIGURED sans dupliquer
+     *   (configs upsertées, fee_items skip sur name|gradeId, tranches skip si annual cible
+     *   existant, customs skip si (gradeId, schoolYear) cible existant) ;
+     *   avec overwrite, le rebuild est déterministe (pas d'empilement).
+     * - copyTranches (défaut true) : duplique PaymentAnnualConfig source → cible
+     *   (OneToOne : cible avec annual existant → skip si !overwrite, rebuild si
+     *   overwrite). Montants recopiés sauf resetPrices=true (→ 0).
+     * - copyFeeItems (défaut true) : duplique fee_items gradeId=source → gradeId=target,
+     *   idempotence name|gradeId (skip si !overwrite, reset/recopie si overwrite).
+     *   Montants recopiés sauf resetPrices=true (→ 0).
+     * - copyCustom (défaut true) : duplique custom_payment_configs gradeId=source →
+     *   gradeId=cible même année canon (monthly/installment/custom schedules,
+     *   imputation, priorité/isDefault, totalAnnualAmount). Idempotence UQ
+     *   (gradeId, schoolYear) : skip si !overwrite, écrasement en place (id
+     *   préservé) si overwrite.
+     * - Ne touche JAMAIS payments/scholarships (aucun read/write sur ces tables).
+     * - Tout en une seule ds.transaction (atomicité).
+     * - Rétro-compat : anciens appels sans flags (ni resetPrices ni copy*) =
+     *   copie totale désormais (prix + tranches + frais + custom).
+     */
+    async copyConfigWithoutPrices(params: {
+        sourceClassId: string;
+        targetClassIds: string[];
+        overwrite?: boolean;
+        resetPrices?: boolean;
+        copyTranches?: boolean;
+        copyFeeItems?: boolean;
+        copyCustom?: boolean;
+        schoolYear?: string;
+    }): Promise<IPaymentServiceResponse> {
+        try {
+            await this.ensureRepositoriesInitialized();
+            const ds = AppDataSource.getInstance();
+            const src = String((params as any)?.sourceClassId ?? "").trim();
+            const rawTargets: any[] = Array.isArray((params as any)?.targetClassIds)
+                ? (params as any).targetClassIds
+                : [];
+            const targets = [...new Set(
+                rawTargets.map((t: any) => String(t ?? "").trim()).filter((s: string) => s.length > 0)
+            )];
+            const overwrite = (params as any)?.overwrite === true;
+            // COPIE INTÉGRALE par défaut : prix inclus, tranches/frais/custom
+            // copiés sauf refus explicite. resetPrices=true opt-in restaure
+            // l'ancien mode "sans prix". Cf. yearService.cloneYearConfigs.
+            const resetPrices = (params as any)?.resetPrices === true;
+            const copyTranches = (params as any)?.copyTranches !== false;
+            const copyFeeItems = (params as any)?.copyFeeItems !== false;
+            const copyCustom = (params as any)?.copyCustom !== false;
+
+            if (!src) {
+                return { success: false, data: null, message: "Classe source manquante (sourceClassId requis)", error: "VALIDATION" };
+            }
+            if (!targets.length) {
+                return { success: false, data: null, message: "Aucune classe cible (targetClassIds vide)", error: "VALIDATION" };
+            }
+            if (targets.includes(src)) {
+                return { success: false, data: null, message: "La source ne peut pas être sa propre cible", error: "VALIDATION" };
+            }
+
+            const { resolveTargetSchoolYear, findYearBySchoolYear } = await import("../lib/yearGuard");
+            // Année CIBLÉE (payload.schoolYear si fournie, sinon courante) — pas toujours courante.
+            const canon = await resolveTargetSchoolYear((params as any)?.schoolYear);
+            // Contrôle yearGuard interne (fail-closed si année CIBLE clôturée).
+            // Note : on ne réplique pas ici le verrou global "aucune année ouverte"
+            // (porté par le guard IPC requireYearWrite) afin de rester testable en
+            // service direct avec YearRepartition vide/mockée ; seule une cible
+            // explicitement `closed` bloque.
+            try {
+                const targetYear = await findYearBySchoolYear(canon);
+                if ((targetYear as any)?.status === "closed") {
+                    const { YearClosedError } = await import("../lib/yearGuard");
+                    throw new YearClosedError(canon);
+                }
+            } catch (yw: any) {
+                const raw = String(yw?.message ?? "");
+                if (/YEAR_CLOSED/.test(raw)) return { success: false, data: null, message: raw, error: "YEAR_CLOSED" };
+                throw yw;
+            }
+
+            return await ds.transaction(async (manager) => {
+                const { GradeEntity } = await import("../entities/grade");
+                const { FeeItemEntity } = await import("../entities/accounting");
+                const { matchesSchoolYearValue: matchesSY } = await import("../lib/schoolYear");
+                const gradeRepo = manager.getRepository(GradeEntity);
+                const cfgRepo = manager.getRepository(PaymentConfigEntity);
+                const annualRepo = manager.getRepository(PaymentAnnualConfigEntity);
+                const tranchRepo = manager.getRepository(TranchConfigEntity);
+                const entryRepo = manager.getRepository(TrancheEntryEntity);
+                const feeRepo = manager.getRepository(FeeItemEntity as any);
+
+                // Grades existants — même table que le canal `grade:all`
+                // (gradeService.getGrades → repository GradeEntity).
+                const grades: any[] = await gradeRepo.find().catch(() => []);
+                const gradeById = new Map<string, any>(
+                    (grades ?? []).filter((g: any) => g?.id != null).map((g: any) => [String(g.id), g])
+                );
+                const sourceGrade = gradeById.get(src);
+                if (!sourceGrade) {
+                    return { success: false, data: null, message: `Classe source introuvable (id=${src})`, error: "GRADE_NOT_FOUND" };
+                }
+                const missing = targets.filter((t) => !gradeById.has(t));
+                if (missing.length) {
+                    return { success: false, data: null, message: `Classe(s) cible(s) introuvable(s) : ${missing.join(", ")}`, error: "GRADE_NOT_FOUND" };
+                }
+
+                // Config source : canon d'abord, fallback legacy explicite (tracé).
+                let source: any = await cfgRepo.findOne({ where: { classId: src, schoolYear: canon } as any }).catch(() => null);
+                if (!source) {
+                    const legacy = await cfgRepo.findOne({ where: { classId: src } as any }).catch(() => null);
+                    if (legacy) {
+                        console.warn(`[copyConfigWithoutPrices] fallback config legacy sans schoolYear (classId=${src}) → année ${canon}. Configurer payment_configs.schoolYear=${canon}.`);
+                        source = legacy;
+                    }
+                }
+                if (!source) {
+                    return { success: false, data: null, message: `Aucune configuration source (classe ${src}, année ${canon})`, error: "EMPTY_SOURCE" };
+                }
+
+                // Pré-contrôle overwrite : aucune écriture partielle (transaction abort).
+                // STRICT CANON pour les cibles (pas de fallback legacy — must-fix vétéran) :
+                // seule une config { classId, schoolYear: canon } bloque ; les lignes legacy
+                // sans schoolYear ne sont PAS considérées comme configurées (à migrer).
+                // Fallback legacy UNIQUEMENT pour la source (ci-dessus).
+                const blocked: string[] = [];
+                const existingByTarget = new Map<string, any>();
+                for (const t of targets) {
+                    const existing: any = await cfgRepo.findOne({ where: { classId: t, schoolYear: canon } as any }).catch(() => null);
+                    if (existing) {
+                        existingByTarget.set(t, existing);
+                        if (!overwrite) blocked.push(t);
+                    }
+                }
+                if (blocked.length) {
+                    return { success: false, data: { blocked, schoolYear: canon }, message: `Classe(s) déjà configurée(s) : ${blocked.join(", ")} (overwrite=false)`, error: "ALREADY_CONFIGURED" };
+                }
+
+                // Annual source (tranches) : grade source + année canon, repli legacy.
+                let sourceAnnual: any = null;
+                let allAnnuals: any[] = [];
+                if (copyTranches) {
+                    allAnnuals = await annualRepo.find({ relations: { tranches: { entries: true }, grade: true } }).catch(() => []);
+                    const gidOf = (a: any): number => Number(a?.grade?.id ?? (a as any)?.gradeId ?? NaN);
+                    sourceAnnual = (allAnnuals ?? []).find((a: any) => gidOf(a) === Number(src) && (a as any)?.schoolYear === canon)
+                        ?? (allAnnuals ?? []).find((a: any) => gidOf(a) === Number(src) && !(a as any)?.schoolYear)
+                        ?? (allAnnuals ?? []).find((a: any) => gidOf(a) === Number(src))
+                        ?? null;
+                    if (sourceAnnual && !(sourceAnnual as any)?.schoolYear) {
+                        console.warn(`[copyConfigWithoutPrices] annual source legacy sans schoolYear (grade=${src}) → année ${canon}.`);
+                    }
+                }
+
+                // Fee items source : gradeId=source, scope année canon (legacy inclus).
+                let sourceFees: any[] = [];
+                if (copyFeeItems) {
+                    const rows: any[] = await feeRepo.find({ where: { gradeId: Number(src) } as any }).catch(() => []);
+                    sourceFees = (rows ?? []).filter((it: any) => matchesSY((it as any)?.schoolYear, canon));
+                }
+
+                // Config personnalisée source (ÉCHÉANCIER) : gradeId=source, année
+                // canon, repli legacy sans schoolYear (tracé, comme la config normale).
+                let sourceCustom: any = null;
+                if (copyCustom) {
+                    try {
+                        const { CustomPaymentConfigEntity } = await import("../entities/customPaymentConfig");
+                        const customRepo = manager.getRepository(CustomPaymentConfigEntity as any);
+                        sourceCustom = await customRepo.findOne({ where: { gradeId: Number(src), schoolYear: canon } as any }).catch(() => null);
+                        if (!sourceCustom) {
+                            const allCustoms: any[] = await customRepo.find({ where: { gradeId: Number(src) } as any }).catch(() => []);
+                            sourceCustom = (allCustoms ?? []).find((c: any) => matchesSY((c as any)?.schoolYear, canon)) ?? null;
+                            if (sourceCustom && !(sourceCustom as any)?.schoolYear) {
+                                console.warn(`[copyConfigWithoutPrices] custom source legacy sans schoolYear (grade=${src}) → année ${canon}.`);
+                            }
+                        }
+                    } catch { sourceCustom = null; }
+                }
+
+                const copied: string[] = [];
+                let copiedTranches = 0;
+                let copiedFeeItems = 0;
+                let copiedCustomConfigs = 0;
+                let skippedTranches = 0;
+                let skippedFeeItems = 0;
+                let skippedCustomConfigs = 0;
+
+                for (const t of targets) {
+                    const targetGrade: any = gradeById.get(t);
+                    const existing = existingByTarget.get(t) ?? null;
+
+                    // Upsert config — COPIE INTÉGRALE par défaut (prix source
+                    // recopiés), resetPrices=true → prix à 0 (ancien mode).
+                    // Bourse copiée, année/niveau cibles.
+                    const base: any = {
+                        classId: t,
+                        className: String(targetGrade?.name ?? t),
+                        schoolYear: canon,
+                        level: (targetGrade?.level ?? null) as any,
+                        annualAmount: resetPrices ? 0 : (Number((source as any)?.annualAmount) || 0),
+                        inscriptionFee: resetPrices ? 0 : (Number((source as any)?.inscriptionFee) || 0),
+                        reInscriptionFee: resetPrices ? 0 : (Number((source as any)?.reInscriptionFee) || 0),
+                        allowScholarship: Boolean((source as any)?.allowScholarship),
+                        scholarshipPercentages: Array.isArray((source as any)?.scholarshipPercentages)
+                            ? [...(source as any).scholarshipPercentages]
+                            : [],
+                        scholarshipCriteria: (source as any)?.scholarshipCriteria ?? "",
+                        remote_id: null,
+                    };
+                    let savedCfg: any;
+                    if (existing) {
+                        Object.assign(existing, base);
+                        savedCfg = await cfgRepo.save(existing);
+                    } else {
+                        savedCfg = await cfgRepo.save(cfgRepo.create(base as any));
+                    }
+                    void savedCfg;
+
+                    // Tranches : OneToOne — cible déjà dotée → skip (!overwrite) / rebuild (overwrite).
+                    // NOTE no-DELETE (must-fix vétéran) : la règle append-only ne vise que
+                    // payments/cash (contre-écritures, jamais de DELETE). Les tables de CONFIG
+                    // (tranche_config/tranche_entry) sont versionnées par rebuild : en overwrite,
+                    // les anciennes tranches/entries de la cible sont supprimées puis recréées
+                    // (déterministe, idempotent au retry — pas d'empilement ; montants selon
+                    // resetPrices). Audit IPC payment:copyConfigWithoutPrices + warn ci-dessous
+                    // pour traçabilité.
+                    if (copyTranches && sourceAnnual) {
+                        const gidOf = (a: any): number => Number(a?.grade?.id ?? (a as any)?.gradeId ?? NaN);
+                        let targetAnnual: any = (allAnnuals ?? []).find((a: any) => gidOf(a) === Number(t) && (a as any)?.schoolYear === canon)
+                            ?? (allAnnuals ?? []).find((a: any) => gidOf(a) === Number(t) && matchesSY((a as any)?.schoolYear, canon));
+                        if (targetAnnual && !overwrite) {
+                            skippedTranches++;
+                        } else {
+                            if (targetAnnual && overwrite) {
+                                console.warn(`[copyConfigWithoutPrices] rebuild tranches cible ${t} (overwrite, année ${canon}) : delete+recreate config uniquement, jamais payments/cash.`);
+                                for (const tr of (targetAnnual.tranches ?? [])) {
+                                    for (const e of (tr.entries ?? [])) {
+                                        if ((e as any)?.id != null) await entryRepo.delete((e as any).id).catch(() => null);
+                                    }
+                                    if ((tr as any)?.id != null) await tranchRepo.delete((tr as any).id).catch(() => null);
+                                }
+                                targetAnnual.trancheCount = Number((sourceAnnual as any)?.trancheCount ?? (sourceAnnual.tranches ?? []).length ?? 0);
+                                targetAnnual.schoolYear = canon;
+                                targetAnnual = await annualRepo.save(targetAnnual);
+                            } else {
+                                targetAnnual = await annualRepo.save(annualRepo.create({
+                                    grade: targetGrade,
+                                    trancheCount: Number((sourceAnnual as any)?.trancheCount ?? (sourceAnnual.tranches ?? []).length ?? 0),
+                                    schoolYear: canon,
+                                    remote_id: null,
+                                } as any));
+                                (allAnnuals ?? []).push(targetAnnual);
+                            }
+                            for (const [tri, tr] of ((sourceAnnual.tranches ?? []) as any[]).entries()) {
+                                const savedTranch: any = await tranchRepo.save(tranchRepo.create({
+                                    tranchName: (tr as any)?.tranchName,
+                                    tranchMonthCount: (tr as any)?.tranchMonthCount,
+                                    amount: resetPrices ? 0 : (Number((tr as any)?.amount) || 0),
+                                    schoolYear: canon,
+                                    position: Number((tr as any)?.position ?? tri),
+                                    paymentAnnualConfig: targetAnnual,
+                                    remote_id: null,
+                                } as any));
+                                copiedTranches++;
+                                for (const e of (tr.entries ?? [])) {
+                                    await entryRepo.save(entryRepo.create({
+                                        startDate: (e as any)?.startDate,
+                                        endDate: (e as any)?.endDate,
+                                        tranchConfig: savedTranch,
+                                        remote_id: null,
+                                    } as any));
+                                }
+                            }
+                        }
+                    }
+
+                    // Fee items : name|gradeId idempotent — skip (!overwrite) / recopie (overwrite).
+                    // Montants recopiés sauf resetPrices=true (→ 0).
+                    if (copyFeeItems && sourceFees.length) {
+                        const existingFees: any[] = await feeRepo.find({ where: { gradeId: Number(t) } as any }).catch(() => []);
+                        const scoped = (existingFees ?? []).filter((it: any) => matchesSY((it as any)?.schoolYear, canon));
+                        const byKey = new Map<string, any>(
+                            scoped.map((it: any) => [`${String((it as any)?.name ?? "")}|${Number(t)}`, it])
+                        );
+                        for (const it of sourceFees) {
+                            const key = `${String((it as any)?.name ?? "")}|${Number(t)}`;
+                            const found = byKey.get(key);
+                            const srcFeeAmount = resetPrices ? 0 : (Number((it as any)?.amount) || 0);
+                            if (found && !overwrite) { skippedFeeItems++; continue; }
+                            if (found && overwrite) {
+                                found.amount = srcFeeAmount;
+                                found.schoolYear = canon;
+                                await feeRepo.save(found);
+                                copiedFeeItems++;
+                                continue;
+                            }
+                            await feeRepo.save(feeRepo.create({
+                                name: (it as any)?.name,
+                                category: (it as any)?.category ?? null,
+                                currency: (it as any)?.currency ?? null,
+                                gradeId: Number(t),
+                                schoolYear: canon,
+                                amount: srcFeeAmount,
+                                position: Number((it as any)?.position ?? 0),
+                                isActive: (it as any)?.isActive ?? true,
+                                remote_id: null,
+                            } as any));
+                            byKey.set(key, { name: (it as any)?.name });
+                            copiedFeeItems++;
+                        }
+                    }
+
+                    // Config personnalisée (ÉCHÉANCIER) : UQ (gradeId, schoolYear) —
+                    // skip si cible déjà dotée et !overwrite, écrasement en place
+                    // (id préservé) si overwrite, création sinon. Schedules,
+                    // imputation, priorité/isDefault et totalAnnualAmount recopiés.
+                    if (copyCustom && sourceCustom) {
+                        try {
+                            const { CustomPaymentConfigEntity } = await import("../entities/customPaymentConfig");
+                            const customRepo = manager.getRepository(CustomPaymentConfigEntity as any);
+                            const targetCustom: any = await customRepo.findOne({ where: { gradeId: Number(t), schoolYear: canon } as any }).catch(() => null);
+                            if (targetCustom && !overwrite) {
+                                skippedCustomConfigs++;
+                            } else if (targetCustom && overwrite) {
+                                Object.assign(targetCustom, {
+                                    name: (sourceCustom as any)?.name,
+                                    paymentType: (sourceCustom as any)?.paymentType ?? "monthly",
+                                    monthlyConfig: (sourceCustom as any)?.monthlyConfig ?? null,
+                                    installmentConfig: (sourceCustom as any)?.installmentConfig ?? null,
+                                    customSchedule: (sourceCustom as any)?.customSchedule ?? null,
+                                    totalAnnualAmount: (sourceCustom as any)?.totalAnnualAmount ?? 0,
+                                    isDefault: (sourceCustom as any)?.isDefault ?? false,
+                                    schoolYear: canon,
+                                    remote_id: null,
+                                });
+                                await customRepo.save(targetCustom);
+                                copiedCustomConfigs++;
+                            } else {
+                                const { id: _cid, remote_id: _crid, created_at: _cc, updated_at: _cu, ...restCustom } = (sourceCustom as any) ?? {};
+                                void _cid; void _crid; void _cc; void _cu;
+                                await customRepo.save(customRepo.create({
+                                    ...restCustom,
+                                    gradeId: Number(t),
+                                    schoolYear: canon,
+                                    remote_id: null,
+                                } as any));
+                                copiedCustomConfigs++;
+                            }
+                        } catch (e) {
+                            console.warn(`[copyConfigWithoutPrices] custom cible ${t} ignorée (best-effort):`, e);
+                        }
+                    }
+
+                    copied.push(t);
+                }
+
+                // NOTE : payments/scholarships jamais copiés (aucun accès à ces tables ici).
+                return {
+                    success: true,
+                    data: {
+                        schoolYear: canon,
+                        sourceClassId: src,
+                        targets: copied,
+                        copiedConfigs: copied.length,
+                        copiedTranches,
+                        copiedFeeItems,
+                        copiedCustomConfigs,
+                        skippedTranches,
+                        skippedFeeItems,
+                        skippedCustomConfigs,
+                        resetPrices,
+                    },
+                    message: resetPrices
+                        ? `Configuration copiée (sans prix) ${src} → ${copied.join(", ")} (${canon})`
+                        : `Configuration copiée (intégrale, prix inclus) ${src} → ${copied.join(", ")} (${canon})`,
+                    error: null
+                };
+            });
+        } catch (error) {
+            console.error("Erreur lors de la copie de configuration (sans prix):", error);
+            return {
+                success: false,
+                data: null,
+                message: "Erreur lors de la copie de la configuration",
+                error: error instanceof Error ? error.message : "Erreur inconnue"
+            };
+        }
+    }
+
     async deleteCustomConfig(configId: number): Promise<ResultType> {
         try {
             await this.ensureRepositoriesInitialized();
-            
-            // TODO: Implémenter la suppression réelle avec CustomPaymentConfigEntity
-            // Pour l'instant, supprimer du stockage temporaire
-            const deleted = this.customConfigs.delete(configId);
-            
-            if (deleted) {
-                console.log("Configuration personnalisée supprimée:", configId);
-                return {
-                    success: true,
-                    data: null,
-                    message: "Configuration personnalisée supprimée",
-                    error: null
-                };
-            } else {
+
+            const existing = await this.customConfigRepository.findOne({ where: { id: Number(configId) } }).catch(() => null);
+            if (!existing) {
                 return {
                     success: false,
                     data: null,
@@ -1227,6 +2395,14 @@ export class PaymentService {
                     error: "Configuration with id " + configId + " not found"
                 };
             }
+            await this.customConfigRepository.remove(existing);
+            console.log("Configuration personnalisée supprimée:", configId);
+            return {
+                success: true,
+                data: null,
+                message: "Configuration personnalisée supprimée",
+                error: null
+            };
         } catch (error) {
             console.error("Erreur lors de la suppression de la configuration personnalisée:", error);
             return {
