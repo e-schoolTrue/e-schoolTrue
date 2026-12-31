@@ -93,7 +93,8 @@ describe('YearService — création manuelle robuste', () => {
       update: () => ({ set: () => ({ execute: vi.fn().mockResolvedValue(undefined) }) }),
     });
     mockYearRepo.find.mockResolvedValue([mkYear({ id: 1, isCurrent: false }), { ...target, isCurrent: true }]);
-    const r = await service.setCurrentYearRepartition(7);
+    // RÈGLE DATE : today doit ∈ [start,end] (2024-09-01 → 2025-06-30).
+    const r = await service.setCurrentYearRepartition(7, new Date('2025-03-01T12:00:00'));
     expect(r.success).toBe(true);
     expect(r.data?.id).toBe(7);
   });

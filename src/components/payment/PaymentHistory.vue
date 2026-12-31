@@ -117,7 +117,7 @@
 
         <el-table-column
           label="Actions"
-          width="100"
+          width="210"
           fixed="right"
           align="center"
         >
@@ -127,22 +127,71 @@
               circle
               size="small"
               :icon="Printer"
+              title="Imprimer"
               @click="printReceipt(row)"
+            />
+            <el-button
+              type="warning"
+              circle
+              size="small"
+              :icon="Edit"
+              title="Modifier"
+              @click="editPayment(row)"
+            />
+            <el-button
+              type="danger"
+              circle
+              size="small"
+              :icon="Delete"
+              title="Annuler"
+              @click="cancelPayment(row)"
+            />
+            <el-button
+              type="success"
+              circle
+              size="small"
+              :icon="Refresh"
+              title="Restaurer (lève l'annulation)"
+              @click="restorePayment(row)"
             />
           </template>
         </el-table-column>
       </el-table>
     </div>
+    <!-- MODIFIER UI : dialogue réutilisé en mode édition (props.payment → channel payment:update). -->
+    <payment-dialog
+      v-model:visible="editDialogVisible"
+      :student="props.student"
+      :config="null"
+      :payment="selectedPayment"
+      @payment-added="handlePaymentEdited"
+    />
   </el-dialog>
 </template>
 
 <script setup lang="ts">
 import { ref, computed, watch } from 'vue';
-import { ElMessage } from 'element-plus';
-import { Printer, Download } from '@element-plus/icons-vue';
+import { ElMessage, ElMessageBox } from 'element-plus';
+import { Printer, Download, Edit, Delete, Refresh } from '@element-plus/icons-vue';
 import * as XLSX from 'xlsx';
 import CurrencyDisplay from '@/components/common/CurrencyDisplay.vue';
 import { useCurrency } from '@/composables/useCurrency.ts';
+import PaymentDialog from '@/components/payment/PaymentDialog.vue';
+import { ensureUnlock, isAccountingLockError, isNoSecretError, mapAccountingError, openGuardedForm } from '@/composables/useAccountingGuard';
+import { strictInvoke } from '@/utils/ipc';
+import { useRouter } from 'vue-router';
+import { useYearStore } from '@/stores/yearStore';
+
+const router = useRouter();
+
+function uuidv4(): string {
+  const c = window.crypto as unknown as { randomUUID?: () => string };
+  if (c?.randomUUID) return c.randomUUID();
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (ch) => {
+    const r = (Math.random() * 16) | 0;
+    return (ch === 'x' ? r : (r & 0x3) | 0x8).toString(16);
+  });
+}
 
 interface Props {
   visible: boolean;
@@ -218,7 +267,11 @@ const loadPayments = async () => {
   try {
     if (!props.student?.id) return;
     
-    const result = await window.ipcRenderer.invoke('payment:getByStudent', props.student.id);
+    // Scopé année du menu (`payment:getByStudent` accepte { studentId, schoolYear }).
+    let sy: string | undefined;
+    try { sy = useYearStore().currentSchoolYear || undefined; } catch { sy = undefined; }
+    const arg = sy ? { studentId: props.student.id, schoolYear: sy } : props.student.id;
+    const result = await window.ipcRenderer.invoke('payment:getByStudent', arg);
 
     if (!result.success) {
       ElMessage.warning('Aucun paiement trouvé pour cet étudiant');
@@ -427,6 +480,157 @@ const printReceipt = async (payment: any) => {
     console.error('Erreur lors de l\'impression:', error);
     ElMessage.error('Erreur lors de l\'impression du reçu');
   }
+};
+
+const editDialogVisible = ref(false);
+const selectedPayment = ref<any | null>(null);
+
+// MODIFIER UI : Edit → openGuardedForm fresh<60s (force+frais) + selectedPayment + dialog.
+const editPayment = async (row: any) => {
+  let opened = false;
+  try {
+    opened = await openGuardedForm(async () => undefined);
+  } catch (err) {
+    if (isNoSecretError(err)) {
+      ElMessage.warning(mapAccountingError(err));
+      void router.push('/comptabilite/setup');
+    }
+    return;
+  }
+  if (!opened) return;
+  try {
+    await ensureUnlock({ force: true, fresh: true });
+  } catch (guardErr) {
+    if (isNoSecretError(guardErr)) {
+      ElMessage.warning(mapAccountingError(guardErr));
+      void router.push('/comptabilite/setup');
+    } else if (isAccountingLockError(guardErr)) {
+      ElMessage.warning(mapAccountingError(guardErr));
+    }
+    return;
+  }
+  selectedPayment.value = {
+    id: row.id,
+    amount: Number(row.amount ?? 0),
+    paymentType: String(row.paymentType ?? row.type ?? 'tuition'),
+    paymentMethod: String(row.paymentMethod ?? 'cash'),
+    comment: String(row.comment ?? ''),
+    studentId: Number(props.student?.id ?? row.studentId ?? 0),
+  };
+  editDialogVisible.value = true;
+};
+
+const handlePaymentEdited = async () => {
+  editDialogVisible.value = false;
+  selectedPayment.value = null;
+  await loadPayments();
+};
+
+// ANNULER UI : prompt motif optionnel + strictInvoke payment:cancel {id, motif, idempotencyKey}.
+// Traçabilité backend : comment taggé [Annulé: motif].
+const cancelPayment = async (row: any) => {
+  let opened = false;
+  try {
+    opened = await openGuardedForm(async () => undefined);
+  } catch (err) {
+    if (isNoSecretError(err)) {
+      ElMessage.warning(mapAccountingError(err));
+      void router.push('/comptabilite/setup');
+    }
+    return;
+  }
+  if (!opened) return;
+  let motif = '';
+  try {
+    const res = await ElMessageBox.prompt(
+      `Annuler le paiement de ${Number(row.amount ?? 0)} (${row.reference ?? `N°${row.id}`}) ? Motif optionnel — tracé [Annulé: motif]. Action irréversible côté caisse (contre-écriture).`,
+      'Annuler le paiement',
+      { inputPlaceholder: 'Motif (optionnel) — ex : erreur de saisie, doublon…', confirmButtonText: 'Oui, annuler', cancelButtonText: 'Retour', type: 'warning' },
+    );
+    motif = String((res as { value?: unknown })?.value ?? '').trim().slice(0, 200);
+  } catch { return; }
+  try {
+    await ensureUnlock({ force: true, fresh: true });
+  } catch (guardErr) {
+    if (isNoSecretError(guardErr)) {
+      ElMessage.warning(mapAccountingError(guardErr));
+      void router.push('/comptabilite/setup');
+    } else if (isAccountingLockError(guardErr)) {
+      ElMessage.warning(mapAccountingError(guardErr));
+    }
+    return;
+  }
+  const payloadWithKey = { id: row.id, motif, idempotencyKey: uuidv4() };
+  try {
+    await strictInvoke('payment:cancel', payloadWithKey);
+  } catch (ipcErr) {
+    if (!isAccountingLockError(ipcErr)) {
+      ElMessage.error(ipcErr instanceof Error ? ipcErr.message : 'Annulation impossible');
+      return;
+    }
+    try {
+      await ensureUnlock({ force: true, fresh: true });
+      await strictInvoke('payment:cancel', payloadWithKey);
+    } catch (retryErr) {
+      ElMessage.error(retryErr instanceof Error ? retryErr.message : 'Annulation impossible');
+      return;
+    }
+  }
+  ElMessage.success('Paiement annulé avec succès');
+  await loadPayments();
+};
+
+// RESTAURER UI : payment:restore (lève le soft-delete + contre-écriture IN, ensureUnlock + confirm).
+// La liste payment:getByStudent exclut les annulés (deleted_at filtré backend) : bouton exposé
+// pour les lignes annulées quand visibles, idempotent ("déjà actif" sinon).
+const restorePayment = async (row: any) => {
+  let opened = false;
+  try {
+    opened = await openGuardedForm(async () => undefined);
+  } catch (err) {
+    if (isNoSecretError(err)) {
+      ElMessage.warning(mapAccountingError(err));
+      void router.push('/comptabilite/setup');
+    }
+    return;
+  }
+  if (!opened) return;
+  try {
+    await ElMessageBox.confirm(
+      `Restaurer le paiement ${row.reference ?? `N°${row.id}`} de ${Number(row.amount ?? 0)} ? (contre-écriture IN)`,
+      'Restaurer le paiement',
+      { confirmButtonText: 'Oui, restaurer', cancelButtonText: 'Retour', type: 'info' },
+    );
+  } catch { return; }
+  try {
+    await ensureUnlock({ force: true, fresh: true });
+  } catch (guardErr) {
+    if (isNoSecretError(guardErr)) {
+      ElMessage.warning(mapAccountingError(guardErr));
+      void router.push('/comptabilite/setup');
+    } else if (isAccountingLockError(guardErr)) {
+      ElMessage.warning(mapAccountingError(guardErr));
+    }
+    return;
+  }
+  const payloadWithKey = { id: row.id, idempotencyKey: uuidv4() };
+  try {
+    await strictInvoke('payment:restore', payloadWithKey);
+  } catch (ipcErr) {
+    if (!isAccountingLockError(ipcErr)) {
+      ElMessage.error(ipcErr instanceof Error ? ipcErr.message : 'Restauration impossible');
+      return;
+    }
+    try {
+      await ensureUnlock({ force: true, fresh: true });
+      await strictInvoke('payment:restore', payloadWithKey);
+    } catch (retryErr) {
+      ElMessage.error(retryErr instanceof Error ? retryErr.message : 'Restauration impossible');
+      return;
+    }
+  }
+  ElMessage.success('Paiement restauré avec succès');
+  await loadPayments();
 };
 
 watch(() => props.visible, (newValue) => {

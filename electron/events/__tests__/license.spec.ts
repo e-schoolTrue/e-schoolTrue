@@ -56,15 +56,28 @@ vi.mock('fs/promises', () => ({
 
 // --- Internal command / service modules (all return trivial mocks) -----------
 
-vi.mock('../../command/index', () => ({}))
-vi.mock('../../command/settingsCommand', () => ({
-  GradeCommand: class {},
-  BranchCommand: class {},
-  ClassRoomCommand: class {},
-  CourseCommand: class {},
-}))
-vi.mock('#electron/command/scheduleCommand', () => ({}))
-vi.mock('../../backend/services/backupService', () => ({}))
+vi.mock('../../command/index', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../command/index')>()
+  return { ...actual }
+})
+vi.mock('../../command/settingsCommand', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../command/settingsCommand')>()
+  return {
+    ...actual,
+    GradeCommand: class {},
+    BranchCommand: class {},
+    ClassRoomCommand: class {},
+    CourseCommand: class {},
+  }
+})
+vi.mock('#electron/command/scheduleCommand', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../command/scheduleCommand')>()
+  return { ...actual }
+})
+vi.mock('../../backend/services/backupService', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../backend/services/backupService')>()
+  return { ...actual }
+})
 vi.mock('../../backend/services/configService', () => ({
   ConfigService: {
     getInstance: vi.fn(() => ({
@@ -73,9 +86,13 @@ vi.mock('../../backend/services/configService', () => ({
     })),
   },
 }))
-vi.mock('../../backend/entities/paymentConfig', () => ({
-  InscriptionFeeEntity: class {},
-}))
+vi.mock('../../backend/entities/paymentConfig', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../backend/entities/paymentConfig')>()
+  return {
+    ...actual,
+    InscriptionFeeEntity: class {},
+  }
+})
 vi.mock('../../backend/services/document-content-service', () => ({
   documentContentService: { get: vi.fn(), update: vi.fn() },
 }))

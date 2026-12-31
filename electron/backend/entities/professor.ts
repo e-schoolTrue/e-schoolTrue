@@ -3,6 +3,18 @@ import { TeachingAssignmentEntity } from "./teaching";
 import {ScheduleEntity} from "./schedule"
 import { FileEntity } from "./file";
 
+/**
+ * ANNUAIRE GLOBAL — pas de `schoolYear` sur ProfessorEntity (choix volontaire, pas d'oubli).
+ * Les profs ne sont JAMAIS clonés par yearService.cloneYearConfigs (sanctuaire
+ * FORBIDDEN_CLONE_ENTITIES) et l'annuaire n'est pas filtré par année : c'est un
+ * VIVIER de réaffectation (comme les élèves avant ReEnrollment), pas un effectif.
+ * Le scope annuel passe par les AFFECTATIONS (TeachingAssignmentEntity.schoolYear,
+ * migration 182) : le dashboard compte les profs ayant ≥1 affectation sur l'année
+ * demandée (STRICT, NULL exclus) → 0 en année vide tant qu'aucune réaffectation
+ * manuelle (createProfessor / updateProfessor / assignTeaching tamponnent l'année).
+ * `getAllProfessors()` sans année reste GLOBAL (listes, planning, paie) ;
+ * avec année canonique → seuls les réaffectés de l'année.
+ */
 @Entity("professors")
 export class ProfessorEntity {
     @PrimaryGeneratedColumn()

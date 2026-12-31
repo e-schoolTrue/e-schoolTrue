@@ -189,13 +189,14 @@ describe('V3 — reEnroll idempotent + getAllStudents filtre schoolYear', () => 
       expect(call[1].sys).toContain('2026')
     })
 
-    it('getAllStudents sans filtre schoolYear → pas de clause sy', async () => {
+    it('getAllStudents sans filtre schoolYear → défaut année courante (strict, clause sy présente)', async () => {
       const qb = createMockQb()
       mockStudentRepo.createQueryBuilder.mockReturnValue(qb)
       const svc = new StudentService()
       await svc.getAllStudents({ page: 1, pageSize: 20, filters: {} })
       const calls = qb.andWhere.mock.calls.map((c: any[]) => String(c[0]))
-      expect(calls.some((s: string) => s.includes('schoolYear'))).toBe(false)
+      // Contrat année-stricte : données intrinsèques toujours scopées (défaut courante, compat).
+      expect(calls.some((s: string) => s.includes('schoolYear'))).toBe(true)
     })
   })
 })

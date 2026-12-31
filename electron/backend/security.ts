@@ -53,14 +53,22 @@ export const COMPTABLE_ALLOW: string[] = ["payment:", "expense:", "cash:", "comp
 export const COMPTABLE_AUTH_ALLOW: string[] = ["comptabilite:verifyPassword", "comptabilite:lock", "comptabilite:status"];
 
 export const rolesForChannel = (channel: string): Role[] => {
-    // Paiements professeurs (salaires — données sensibles) : allow-list exacte
-    // ["admin", "professor", "comptable"] AVANT le match PROFESSOR_WRITE.
+    // Paiements professeurs (salaires — données sensibles) :
+    // - create/update + lectures list/stats : ["admin", "professor", "comptable"]
+    //   (droit d'écriture/lecture professor conservé pour ProfessorPaymentView).
+    // - cancel/restore (annulation comptable destructive logiquement) :
+    //   ["admin", "comptable"] UNIQUEMENT — professor retiré (must-fix vétéran :
+    //   un professeur ne doit pas pouvoir annuler/restaurer sa propre paie,
+    //   même la sienne ; acte comptable + contre-écriture caisse).
     // - Ne pas ajouter "professor:payment:" à COMPTABLE_ALLOW (inopérant car
-    //   PROFESSOR_WRITE_EXACT est évalué en premier).
-    // - Ne pas restreindre à ["admin","comptable"] seul (casserait le droit
-    //   existant de professor en écriture + lecture UI ProfessorPaymentView).
+    //   ce bloc exact est évalué en premier).
     // - Ne pas élargir à tout "professor:*" (create/update/delete restent admin+professor).
-    // - Lectures professor:payments:list / stats alignées sur create/update (deny-by-default).
+    if (
+        channel === "professor:payment:cancel" ||
+        channel === "professor:payment:restore"
+    ) {
+        return ["admin", "comptable"];
+    }
     if (
         channel === "professor:payment:create" ||
         channel === "professor:payment:update" ||
@@ -198,7 +206,12 @@ interface ProtectedHandleOptions {
     };
 }
 
-/** Résout l'année d'une référence (approve/reject par id) pour la garde année. */
+/** Résout l'année d'une référence (approve/reject/update/cancel par id) pour la garde année.
+ * Fail-closed : si un id fini est fourni mais que la ligne ou son schoolYear
+ * est introuvable, throw (NOT_FOUND / YEAR_RESOLVE_FAILED) au lieu de
+ * retourner undefined (qui retomberait sur l'année courante = fail-open).
+ * L'appelant (protectedHandle) propage ces erreurs sans les avaler.
+ */
 async function resolveYearFromRef(channel: string, payload: any): Promise<string | undefined> {
     try {
         const ds: any = (await import("../data-source")).AppDataSource.getInstance();
@@ -207,7 +220,31 @@ async function resolveYearFromRef(channel: string, payload: any): Promise<string
         if (channel.startsWith("expense:") && Number.isFinite(id)) {
             const { ExpenseEntity } = await import("./entities/accounting");
             const e: any = await ds.getRepository(ExpenseEntity).findOne({ where: { id } });
+            if (!e) throw new Error("NOT_FOUND: dépense introuvable (fail-closed année)");
+            if (!e?.schoolYear) throw new Error("YEAR_RESOLVE_FAILED: schoolYear dépense introuvable (fail-closed)");
             return e?.schoolYear ?? undefined;
+        }
+        // Annulation comptable : l'année verrouillée est celle du paiement d'origine.
+        // Fail-closed : id fini mais paiement absent ou sans schoolYear → throw.
+        if ((channel === "payment:update" || channel === "payment:cancel" || channel === "payment:restore") && Number.isFinite(id)) {
+            const { PaymentEntity } = await import("./entities/payment");
+            const p: any = await ds.getRepository(PaymentEntity).findOne({ where: { id } } as any).catch(() => null);
+            if (!p) throw new Error(`NOT_FOUND: paiement #${id} introuvable (fail-closed année)`);
+            if (!p?.schoolYear) throw new Error(`YEAR_RESOLVE_FAILED: schoolYear paiement #${id} introuvable (fail-closed)`);
+            return p?.schoolYear ?? undefined;
+        }
+        if ((channel === "professor:payment:cancel" || channel === "professor:payment:restore") && Number.isFinite(id)) {
+            const { ProfessorPaymentEntity } = await import("./entities/professorPayment");
+            const p: any = await ds.getRepository(ProfessorPaymentEntity).findOne({ where: { id } }).catch(() => null);
+            if (!p) throw new Error(`NOT_FOUND: paie prof #${id} introuvable (fail-closed année)`);
+            const m: string | undefined = p?.month;
+            const mm = /^(\d{4})-(\d{2})$/.exec(String(m ?? ""));
+            if (mm) {
+                const y = Number(mm[1]); const mo = Number(mm[2]);
+                return mo >= 9 ? `${y}-${y + 1}` : `${y - 1}-${y}`;
+            }
+            // Mois illisible et pas de schoolYear stockée → fail-closed (pas de repli année courante).
+            throw new Error(`YEAR_RESOLVE_FAILED: mois paie prof #${id} illisible (fail-closed)`);
         }
         if (channel === "teacher:validate" && Number.isFinite(id)) {
             const { SalarySlipEntity } = await import("./entities/accounting");
@@ -286,7 +323,15 @@ export function protectedHandle(
                     explicitLevel = (ex as any).level;
                     force = ex.force;
                     if (explicit == null && obj != null) {
-                        explicit = await resolveYearFromRef(channel, obj).catch(() => undefined);
+                        try {
+                            explicit = await resolveYearFromRef(channel, obj);
+                        } catch (refErr: any) {
+                            const rawRef = String(refErr?.message ?? "");
+                            // Fail-closed : NOT_FOUND / YEAR_RESOLVE_FAILED / YEAR_CLOSED
+                            // se propagent (jamais de repli année courante).
+                            if (/NOT_FOUND|YEAR_RESOLVE_FAILED|YEAR_CLOSED/.test(rawRef)) throw refErr;
+                            explicit = undefined;
+                        }
                     }
                 }
                 await requireYearWritable({ schoolYear: explicit, level: explicitLevel, force, actorRole: actorSnapshot?.role });

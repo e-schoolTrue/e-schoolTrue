@@ -322,10 +322,12 @@ const validateImport = async () => {
       // Assigner la classe sélectionnée manuellement
       mappedRow["gradeId"] = selectedGradeId.value;
       
-      // Ajouter l'année scolaire par défaut si non définie
+      // Année scolaire : JAMAIS de défaut civil auto (ex. Oct 2026 → "2026-2027"
+      // même sous login 2025-2026 : migration silencieuse N → N+1).
+      // On laisse vide : NewStudentView applique l'année du login (affichée
+      // dans l'alerte "Inscription en année X") et avertit visiblement.
       if (!mappedRow["schoolYear"]) {
-        const currentYear = new Date().getFullYear();
-        mappedRow["schoolYear"] = `${currentYear}-${currentYear + 1}`;
+        mappedRow["schoolYear"] = "";
       }
       
       // S'assurer que tous les champs importants ont des valeurs par défaut

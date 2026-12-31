@@ -2,11 +2,67 @@ import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
 import { ElMessage } from 'element-plus'
 import type { YearRepartitionResponse, SchoolLevel } from '@/types/year'
-import { YEAR_CLOSED_CODE } from '@/types/year'
+import { YEAR_CLOSED_CODE, YEAR_OUT_OF_RANGE_CODE } from '@/types/year'
 import { normalizeLevel, SCHOOL_LEVELS } from '@/types/schoolLevel'
+import { findCoveringYear } from '@/utils/schoolYear'
 
 /** Clé de persistance de l'année active (localStorage). */
 export const YEAR_STORAGE_KEY = 'activeYear'
+
+/**
+ * Normalise un libellé d'année scolaire pour déduplication login.
+ * - trim, séparateurs `/`, `–`, `—` → `-`, espaces supprimés.
+ * - suffixe 2 chiffres `2025-26` → `2025-2026`.
+ * - sinon valeur trimmée telle quelle (jamais null → `''` = ignorée).
+ */
+export function normalizeSchoolYearKey(raw: unknown): string {
+  if (raw == null) return ''
+  let s = String(raw).trim()
+  if (!s) return ''
+  s = s.replace(/[/–—]/g, '-').replace(/\s*-\s*/g, '-').replace(/\s+/g, '')
+  const m = /^(\d{4})-(\d{2}|\d{4})$/.exec(s)
+  if (m) {
+    const a = Number(m[1])
+    let bStr = m[2]
+    if (bStr.length === 2) bStr = String(a + 1)
+    return `${m[1]}-${bStr}`
+  }
+  return s
+}
+
+/**
+ * Déduplique des répartitions par année scolaire normalisée.
+ * - 3 lignes (préscolaire/primaire/secondaire) même `schoolYear` → 1 seule.
+ * - Représentant = première avec `isCurrent`, sinon active, sinon première.
+ * - Tri décroissant (`2026-2027` avant `2025-2026`).
+ */
+export function dedupeYearsBySchoolYear<T extends Pick<YearRepartitionResponse, 'id' | 'schoolYear' | 'isCurrent' | 'status'>>(
+  rows: T[],
+): T[] {
+  const groups = new Map<string, T[]>()
+  for (const y of rows) {
+    const key = normalizeSchoolYearKey((y as { schoolYear?: unknown }).schoolYear)
+    if (!key) continue
+    const arr = groups.get(key)
+    if (arr) arr.push(y)
+    else groups.set(key, [y])
+  }
+  const out: T[] = []
+  for (const [, siblings] of groups) {
+    const ranked = [...siblings].sort((a, b) => {
+      const ac = a.isCurrent === true ? 0 : 1
+      const bc = b.isCurrent === true ? 0 : 1
+      if (ac !== bc) return ac - bc
+      const aOpen = ((a as { status?: string }).status ?? 'active') !== 'closed' ? 0 : 1
+      const bOpen = ((b as { status?: string }).status ?? 'active') !== 'closed' ? 0 : 1
+      if (aOpen !== bOpen) return aOpen - bOpen
+      return Number((a as { id?: number }).id ?? 0) - Number((b as { id?: number }).id ?? 0)
+    })
+    const rep = ranked[0]
+    if (rep) out.push(rep)
+  }
+  return out.sort((a, b) => String(b.schoolYear).localeCompare(String(a.schoolYear)))
+}
 
 /**
  * Flag posé AVANT clear() lors d'un import/restore : survit au
@@ -42,6 +98,19 @@ function unwrapOne<T>(res: unknown): T | null {
   return (res ?? null) as T | null
 }
 
+/**
+ * RÈGLE DATE — année en cours ssi today ∈ [start,end].
+ * Cherche la couvrante dans `rows` (ouvertes uniquement), la plus récente
+ * en cas d'égalité. Périodes vides/malformées → ignorées. Jamais de fallback
+ * "plus récente", jamais de flag `isCurrent` arbitraire.
+ */
+export function findCurrentYearByDate<T extends Pick<YearRepartitionResponse, 'schoolYear' | 'status' | 'periodConfigurations'>>(
+  rows: T[],
+  at: Date = new Date(),
+): T | null {
+  return findCoveringYear(rows as any, at) as unknown as T | null;
+}
+
 function isClosedError(err: unknown): boolean {
   const msg =
     err instanceof Error
@@ -52,6 +121,16 @@ function isClosedError(err: unknown): boolean {
   return msg.includes(YEAR_CLOSED_CODE)
 }
 
+function isOutOfRangeError(err: unknown): boolean {
+  const msg =
+    err instanceof Error
+      ? `${err.message} ${(err as { code?: string }).code ?? ''}`
+      : typeof err === 'string'
+        ? err
+        : JSON.stringify(err ?? '')
+  return msg.includes(YEAR_OUT_OF_RANGE_CODE)
+}
+
 /**
  * Store année scolaire active — plan V3 + verrou global.
  *
@@ -60,9 +139,12 @@ function isClosedError(err: unknown): boolean {
  * (el-tag, sans dropdown, sans @change). L'année de travail est choisie
  * AU LOGIN puis reste figée pour la session.
  *
- * GARDE-FOU — `setActiveYear` autorisé UNIQUEMENT depuis :
- * - `LoginView` (choix initial),
- * - `YearRepartitionView` admin (gouvernance, après `yearRepartition:setCurrent`).
+ * GARDE-FOU — `setActiveYear` / `setViewYear` (VIEW, consultation manuelle) :
+ * - `LoginView` (choix initial, toute année existante open/closed),
+ * - `YearRepartitionView` admin (bouton « Consulter », resynchro post-promotion).
+ * `promoteToCurrent` (PROMOTION isCurrent serveur) : UNIQUEMENT
+ * `YearRepartitionView` admin (gouvernance, après `yearRepartition:setCurrent`,
+ * garde plage YEAR_OUT_OF_RANGE conservée).
  * Tout autre appel est INTERDIT (notamment aucun switch dans le menu).
  * - `fetchList` / `fetchCurrent` : lectures autorisées partout (warm store,
  *   N-1 réinscription, bornes rapports) — elles ne changent JAMAIS `activeYear`.
@@ -136,23 +218,43 @@ export const useYearStore = defineStore('year', () => {
   const hasLegacyYears = computed(() => yearsByLevel.value.LEGACY.length > 0)
 
   /**
-   * Année courante d'un niveau : ligne du niveau `isCurrent` + ouverte en
-   * priorité, repli année globale legacy (compat), sinon `null`.
+   * Année courante d'un niveau — RÈGLE DATE : today ∈ [start,end].
+   * Exact-niveau couvrant en priorité, repli global legacy couvrant, sinon null.
+   * AUCUN fallback plus récente, AUCUN repli `activeYear`, AUCUN flag `isCurrent`.
+   * Vacances/inter-année → null (empty-state UI).
+   * `at` injectable en tests (défaut today).
    */
-  function getCurrent(level: SchoolLevel): YearRepartitionResponse | null {
-    const scoped = yearsForLevel(level).filter((y) => y.isCurrent && y.status !== 'closed')
-    if (scoped.length > 0) {
-      return (
-        [...scoped].sort((a, b) => String(b.schoolYear).localeCompare(String(a.schoolYear)))[0] ?? null
-      )
-    }
-    const flaggedLegacy = yearsByLevel.value.LEGACY.filter((y) => y.isCurrent && y.status !== 'closed')
-    if (flaggedLegacy.length > 0) return flaggedLegacy[0] ?? null
-    if (activeYear.value && (levelOf(activeYear.value) === level || levelOf(activeYear.value) == null)) {
-      return activeYear.value.status === 'closed' ? null : activeYear.value
-    }
-    return null
+  function getCurrent(level: SchoolLevel, at: Date = new Date()): YearRepartitionResponse | null {
+    const t = at instanceof Date && !Number.isNaN(at.getTime()) ? at : new Date();
+    const exactCovering = findCoveringYear(
+      yearsForLevel(level).filter((y) => (y.status ?? 'active') !== 'closed'),
+      t,
+    );
+    if (exactCovering) return exactCovering;
+    const legacyCovering = findCoveringYear(
+      yearsByLevel.value.LEGACY.filter((y) => (y.status ?? 'active') !== 'closed'),
+      t,
+    );
+    return legacyCovering;
   }
+
+  /** Courante GLOBALE par date (tous niveaux, ouvertes uniquement) — header + login. */
+  function getDateCurrent(at: Date = new Date()): YearRepartitionResponse | null {
+    const t = at instanceof Date && !Number.isNaN(at.getTime()) ? at : new Date();
+    return findCoveringYear(
+      list.value.filter((y) => (y.status ?? 'active') !== 'closed'),
+      t,
+    );
+  }
+
+  /** Année en cours par date (globale) — `null` en vacances/inter-année (empty-state). */
+  const dateCurrentYear = computed<YearRepartitionResponse | null>(() => {
+    try {
+      return getDateCurrent(new Date());
+    } catch {
+      return null;
+    }
+  });
 
   /** Courantes par niveau (repli legacy inclus, voir `getCurrent`). */
   const currentByLevel = computed<Record<SchoolLevel, YearRepartitionResponse | null>>(() => ({
@@ -175,6 +277,25 @@ export const useYearStore = defineStore('year', () => {
     const scoped = yearsForLevel(level)
     if (scoped.some((y) => y.isCurrent && y.status === 'closed')) return true
     return isReadOnlyFor(level)
+  }
+
+  /**
+   * Années UNIQUES pour le login : 1 entrée par `schoolYear` normalisé.
+   * La liste brute contient 1 ligne PAR NIVEAU (préscolaire/primaire/
+   * secondaire) → sans déduplication le select login affiche `2025-2026`
+   * 3 fois. Tri décroissant, représentant = `isCurrent` en priorité
+   * (label « (en cours) » une seule fois). Le niveau reste dans `list`
+   * pour l'après-login (`getCurrent(level)`, `yearsByLevel`).
+   */
+  const distinctSchoolYears = computed<YearRepartitionResponse[]>(() =>
+    dedupeYearsBySchoolYear(list.value),
+  )
+
+  /** Lignes brutes partageant la même année normalisée (tous niveaux). */
+  function yearsForSchoolYear(schoolYear: unknown): YearRepartitionResponse[] {
+    const key = normalizeSchoolYearKey(schoolYear)
+    if (!key) return []
+    return list.value.filter((y) => normalizeSchoolYearKey(y.schoolYear) === key)
   }
 
   // --- Helpers persistance ---
@@ -338,22 +459,62 @@ export const useYearStore = defineStore('year', () => {
   }
 
   /**
-   * Fixe l'année active via validation serveur — usage restreint :
-   * login (`LoginView`) et gouvernance admin (`YearRepartitionView` après
-   * `yearRepartition:setCurrent`). Tout autre appel est interdit
-   * (les écrans métier consomment `activeYear` silencieusement, sans UI année ;
-   * le header menu est en lecture seule, sans switch).
+   * ANNÉE AFFICHÉE / ACTIVE (navigation manuelle, consultation) — LECTURE PURE.
+   * Autorise TOUTE année existante (open ou closed), même hors plage date,
+   * même passée : la consultation 2025-2026 (634 élèves/payments) ne doit
+   * jamais lever YEAR_OUT_OF_RANGE. Aucun toast d'erreur ici.
+   * - closed → lecture seule (les écritures restent refusées côté backend
+   *   via `yearGuard.requireYearWritable` → YEAR_CLOSED).
+   * - Le badge « En cours » reste PAR DATE (`findCoveringYear`, today ∈
+   *   [start,end]) dans `dashbord-menu` / `LoginView`, jamais via ce setter.
+   * Ne promeut JAMAIS `isCurrent` serveur (voir `promoteToCurrent`).
    *
-   * B2 : canal canonique `yearRepartition:setCurrent` en premier,
-   * alias V3 `year:switch` en repli (le backend actuel n'expose que
-   * `yearRepartition:*`).
+   * @param yearId - Identifiant de l'année à afficher.
+   * @throws {Error} `YEAR_NOT_FOUND` si l'année est inconnue de `list`.
+   */
+  async function setViewYear(yearId: number): Promise<YearRepartitionResponse> {
+    if (list.value.length === 0) {
+      try {
+        await fetchList()
+      } catch {
+        /* best-effort : on cherche quand même dans le cache mémoire */
+      }
+    }
+    const year = list.value.find((y) => y.id === yearId) ?? null
+    if (!year) throw new Error(`YEAR_NOT_FOUND: année #${yearId} inconnue (consultation impossible)`)
+    activeYear.value = year
+    persist(year)
+    return year
+  }
+
+  /**
+   * Fixe l'année active — SÉMANTIQUE VIEW (consultation manuelle).
+   * Alias historique de `setViewYear` : autorise toute année existante
+   * (open ou closed, lecture seule si closed), SANS refus YEAR_OUT_OF_RANGE.
+   * Réservé au login (`LoginView`), à la gouvernance admin
+   * (`YearRepartitionView` → bouton « Consulter ») et à la resynchro
+   * post-promotion. Ne touche jamais `isCurrent` serveur.
    *
    * @param yearId - Identifiant de l'année cible.
-   * @throws {Error} `YEAR_CLOSED` si l'année est clôturée (toast déjà affiché).
+   * @throws {Error} `YEAR_NOT_FOUND` si inconnue (pas de toast, l'appelant gère).
    */
   async function setActiveYear(yearId: number): Promise<YearRepartitionResponse> {
+    return setViewYear(yearId)
+  }
+
+  /**
+   * PROMOUVOIR en année en cours — GOUVERNANCE ADMIN UNIQUEMENT
+   * (`YearRepartitionView` → `yearRepartition:setCurrent`).
+   * Garde la règle date : refuse hors plage (today ∉ [start,end]) avec
+   * YEAR_OUT_OF_RANGE + message clair, et les clôturées avec YEAR_CLOSED.
+   *
+   * @param yearId - Identifiant de l'année à promouvoir.
+   * @throws {Error} `YEAR_CLOSED` si l'année est clôturée (toast déjà affiché).
+   * @throws {Error} `YEAR_OUT_OF_RANGE` si today ∉ [start,end] (toast déjà affiché).
+   */
+  async function promoteToCurrent(yearId: number): Promise<YearRepartitionResponse> {
     const invoke = getIpc()
-    if (!invoke) throw new Error('IPC indisponible : bascule d’année impossible')
+    if (!invoke) throw new Error('IPC indisponible : promotion d’année impossible')
     loading.value = true
     try {
       const attempts: Array<{ name: string; args: unknown[] }> = [
@@ -373,7 +534,11 @@ export const useYearStore = defineStore('year', () => {
             }
             lastError = new Error(res.message || res.error || `Échec ${ch.name}`)
             if (isClosedError(lastError) || String(res.code ?? '').includes(YEAR_CLOSED_CODE)) {
-              ElMessage.error('Année clôturée — bascule refusée (lecture seule).')
+              ElMessage.error('Année clôturée — promotion en cours refusée (lecture seule).')
+              throw lastError
+            }
+            if (isOutOfRangeError(lastError) || String(res.code ?? '').includes(YEAR_OUT_OF_RANGE_CODE)) {
+              ElMessage.error('Année hors plage à cette date — promotion en cours refusée (YEAR_OUT_OF_RANGE) : seule l’année couvrant aujourd’hui peut être définie en cours. Utilisez « Consulter » pour afficher une année passée en lecture.')
               throw lastError
             }
             continue
@@ -388,7 +553,11 @@ export const useYearStore = defineStore('year', () => {
           }
         } catch (err) {
           if (isClosedError(err)) {
-            ElMessage.error('Année clôturée — bascule refusée (lecture seule).')
+            ElMessage.error('Année clôturée — promotion en cours refusée (lecture seule).')
+            throw err
+          }
+          if (isOutOfRangeError(err)) {
+            ElMessage.error('Année hors plage à cette date — promotion en cours refusée (YEAR_OUT_OF_RANGE) : seule l’année couvrant aujourd’hui peut être définie en cours. Utilisez « Consulter » pour afficher une année passée en lecture.')
             throw err
           }
           lastError = err
@@ -396,7 +565,7 @@ export const useYearStore = defineStore('year', () => {
           continue
         }
       }
-      throw lastError instanceof Error ? lastError : new Error('Bascule d’année impossible')
+      throw lastError instanceof Error ? lastError : new Error('Promotion d’année impossible')
     } finally {
       loading.value = false
     }
@@ -459,12 +628,19 @@ export const useYearStore = defineStore('year', () => {
     levelOf,
     yearsForLevel,
     getCurrent,
+    getDateCurrent,
+    dateCurrentYear,
     isReadOnlyFor,
     isClosedFor,
+    // --- login : années uniques (1 par schoolYear) ---
+    distinctSchoolYears,
+    yearsForSchoolYear,
     fetchList,
     fetchCurrent,
     init,
     setActiveYear,
+    setViewYear,
+    promoteToCurrent,
     nextSchoolYearLabel,
     clear,
     refreshAfterClose,

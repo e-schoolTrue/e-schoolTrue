@@ -25,6 +25,7 @@ import { ZipArchive } from 'archiver';
 import extract from 'extract-zip';
 import { AppDataSource } from '../../data-source';
 import { cleanupWalSidecars } from '../../preboot';
+import { runMigrationsSafely } from '../../migration-runner';
 
 // ---------------------------------------------------------------------------
 // Types publics
@@ -83,6 +84,12 @@ export interface RelaunchResult {
   safetyBackup: string;
   /** Dev uniquement : fenêtre rechargée (loadURL dev / reload), redémarrage manuel conseillé. */
   devReload?: boolean;
+  /** Migrations rejouées automatiquement sur la DB restaurée (sans redémarrage).
+   * Vide = schéma déjà à jour. Absent sur les chemins d'échec. */
+  migrated?: string[];
+  /** Backup pré-migration VACUUM INTO conservé à côté de database.db (audit/UI).
+   * Vide/absent = base déjà à jour (aucun backup créé) ou chemin d'échec. */
+  backupPath?: string;
 }
 
 interface Envelope<T> {
@@ -641,6 +648,73 @@ export class LocalBackupService {
   }
 
   /**
+   * Post-swap (cause racine backup-20261005) : la DB restaurée garde l'ancien
+   * schéma (ex. sans tranch_config.position) jusqu'au prochain reboot — le clone
+   * échouait SCHEMA_INCOMPLETE en exigeant un redémarrage manuel. On rejoue donc
+   * les migrations pendantes ICI, sans redémarrage : backup best-effort +
+   * ensureBaseline + runMigrations + postVerify via runMigrationsSafely sur la
+   * NOUVELLE DB, avec progression/log actionnable. En échec : throw (l'appelant
+   * refuse l'opération et tente le rollback vers la DB précédente au lieu de
+   * laisser un schéma partiel silencieux).
+   */
+  private async runPostReplaceMigrations(): Promise<{ ran: string[]; backupPath: string }> {
+    const ds = AppDataSource.getInstance();
+    console.log('[LocalBackup] Schéma de la DB restaurée : application automatique des migrations pendantes (sans redémarrage)…');
+    const res = await runMigrationsSafely(ds, this.dbPath);
+    console.log(
+      `[LocalBackup] Migrations post-restore/import OK : ${res.ran.length ? res.ran.join(', ') : '(aucune — schéma déjà à jour)'}` +
+      (res.backupPath ? ` (backup ${path.basename(res.backupPath)})` : '') +
+      (res.baselineMarked ? ' [baseline legacy marquée]' : '')
+    );
+    // runMigrations ne remplace pas la DataSource : les services restent liés,
+    // refresh par sûreté (même hook sans import circulaire que replaceDbAndUploads).
+    this.refreshBoundServices();
+    return { ran: res.ran, backupPath: res.backupPath };
+  }
+
+  /**
+   * Rollback vers la DB précédente (safety zip pré-restore/pré-import) quand les
+   * migrations post-swap échouent. Best-effort : extraction du safety zip vers un
+   * workDir frais puis replaceDbAndUploads (swap + reopen + refresh). Ne throw
+   * jamais : true si rollback OK, false sinon (l'appelant reporte le détail dans
+   * MIGRATION_FAILED, safety backup conservé comme filet de dernier recours).
+   */
+  private async rollbackToSafetyBackup(safetyBackupId: string): Promise<boolean> {
+    try {
+      const safetyZip = this.resolveBackupFile(safetyBackupId);
+      if (!fs.existsSync(safetyZip)) {
+        console.error(`[LocalBackup] Rollback impossible : safety backup introuvable (${safetyBackupId}).`);
+        return false;
+      }
+      const workDir = path.join(this.stagingDir, `rollback-${Date.now()}-${process.pid}`);
+      await fsp.mkdir(workDir, { recursive: true });
+      try {
+        await extract(safetyZip, { dir: workDir });
+        // Garde post-extract symétrique aux autres chemins (restore/validate) :
+        // plafond anti zip-bomb sur le contenu décompressé.
+        if ((await this.dirSizeBytes(workDir)) > MAX_CANDIDATE_BYTES) {
+          console.error('[LocalBackup] Rollback impossible : contenu décompressé trop volumineux.');
+          return false;
+        }
+        const safetyDb = path.join(workDir, DB_FILENAME);
+        if (!fs.existsSync(safetyDb) || !(await this.readMagicOk(safetyDb))) {
+          console.error('[LocalBackup] Rollback impossible : safety backup sans database.db lisible.');
+          return false;
+        }
+        const up = path.join(workDir, UPLOADS_DIRNAME);
+        await this.replaceDbAndUploads(safetyDb, fs.existsSync(up) ? up : null);
+        console.log(`[LocalBackup] Rollback OK : DB précédente restaurée depuis ${safetyBackupId}.`);
+        return true;
+      } finally {
+        await fsp.rm(workDir, { recursive: true, force: true }).catch(() => undefined);
+      }
+    } catch (e) {
+      console.error('[LocalBackup] Rollback vers le safety backup ÉCHOUÉ :', (e as Error)?.message ?? e);
+      return false;
+    }
+  }
+
+  /**
    * Re-crée les services liés à la DataSource après un remplacement à froid.
    * Sans cela, `yearRepartition:getAll` pré-login (et login/auth) interroge
    * l'ancienne connexion détruite → liste vide → « Aucune année ouverte ».
@@ -684,8 +758,10 @@ export class LocalBackupService {
         const rows = (await ds.query('SELECT schoolYear, isCurrent, status FROM year_repartition ORDER BY schoolYear DESC')) as typeof years;
         if (Array.isArray(rows)) years = rows;
       } catch { /* table absente → compte 0 ci-dessous */ }
-      // Activation : la plus récente OUVERTE devient courante (idempotent,
-      // no-op si déjà une courante / DB vide / tout clôturé).
+      // RÈGLE DATE : lecture pure de l'année couvrant today (AUCUNE auto-promotion
+      // vers la plus récente, AUCUNE écriture isCurrent). Vacances/inter-année
+      // → null (empty-state). Le `flagged` ci-dessous sert uniquement au libellé
+      // de log, jamais à promouvoir.
       let current: string | null = null;
       try {
         const svc = (global as unknown as { yearRepartitionService?: { ensureOneCurrentAfterImport?: (d: Date) => Promise<{ data?: { schoolYear?: string } | null }> } }).yearRepartitionService;
@@ -882,6 +958,29 @@ export class LocalBackupService {
       }
 
       await this.replaceDbAndUploads(stagingDb, hasUploads ? up : null);
+      // Cause racine : la DB restaurée garde l'ancien schéma jusqu'au reboot.
+      // On rejoue les pendantes SANS redémarrage ; en échec on refuse
+      // l'opération (rollback vers la DB précédente si possible) au lieu de
+      // laisser un schéma partiel qui ferait échouer le clone en
+      // SCHEMA_INCOMPLETE avec consigne de redémarrage manuel.
+      let migrated: string[] = [];
+      let migrationBackupPath = '';
+      try {
+        const post = await this.runPostReplaceMigrations();
+        migrated = post.ran;
+        migrationBackupPath = post.backupPath ?? '';
+      } catch (e) {
+        const detail = e instanceof Error ? e.message : String(e ?? 'erreur inconnue');
+        console.error('[LocalBackup] Migrations post-restore ÉCHEC — refus + rollback vers la DB précédente :', detail);
+        const rolledBack = await this.rollbackToSafetyBackup(safety.data.id);
+        // Le restore auto du runner a pu détruire la connexion : réouverture
+        // best-effort pour ne pas laisser le main sans DB ouverte.
+        try { await AppDataSource.reinitialize(); } catch { /* déjà loggé */ }
+        this.refreshBoundServices();
+        if (workDir) await fsp.rm(workDir, { recursive: true, force: true }).catch(() => undefined);
+        this.isRestoring = false;
+        return fail('MIGRATION_FAILED', `Migrations post-restauration impossibles (${detail}) — restauration annulée${rolledBack ? ', DB précédente restaurée' : `, safety backup conservé (${safety.data.id})`}. Aucun schéma partiel conservé.`);
+      }
       // Même processus (dev-reload sans reboot) : la liste pré-login doit voir
       // les années du zip et la plus récente ouverte devient courante.
       await this.activateImportedYear('restore');
@@ -892,7 +991,10 @@ export class LocalBackupService {
       this.isRestoring = false;
       await this.broadcastDbReplaced('restore');
       const { devReload } = this.relaunch(`restore ${basename}`);
-      return ok({ relaunching: true, safetyBackup: safety.data.id, ...(devReload ? { devReload: true as const } : {}) });
+      // Succès : le workDir restore-* a rempli son rôle (DB copiée + uploads basculés) —
+      // nettoyage symétrique aux chemins d'échec pour ne laisser aucun extrait orphelin.
+      if (workDir) await fsp.rm(workDir, { recursive: true, force: true }).catch(() => undefined);
+      return ok({ relaunching: true, safetyBackup: safety.data.id, migrated, ...(migrationBackupPath ? { backupPath: migrationBackupPath } : {}), ...(devReload ? { devReload: true as const } : {}) });
     } catch (e) {
       console.error('[LocalBackup] restoreBackup:', e);
       // QA-1 : nettoyage staging en échec (même pattern que validateCandidate),
@@ -988,6 +1090,24 @@ export class LocalBackupService {
       }
 
       await this.replaceDbAndUploads(stagingDb, hasUploads ? up : null);
+      // Même cause racine que restoreBackup : la DB importée garde l'ancien
+      // schéma jusqu'au reboot. Rejeu des pendantes SANS redémarrage ; en échec
+      // on refuse l'opération (rollback vers la DB précédente si possible).
+      let migrated: string[] = [];
+      let migrationBackupPath = '';
+      try {
+        const post = await this.runPostReplaceMigrations();
+        migrated = post.ran;
+        migrationBackupPath = post.backupPath ?? '';
+      } catch (e) {
+        const detail = e instanceof Error ? e.message : String(e ?? 'erreur inconnue');
+        console.error('[LocalBackup] Migrations post-import ÉCHEC — refus + rollback vers la DB précédente :', detail);
+        const rolledBack = await this.rollbackToSafetyBackup(safety.data.id);
+        try { await AppDataSource.reinitialize(); } catch { /* déjà loggé */ }
+        this.refreshBoundServices();
+        this.isRestoring = false;
+        return fail('MIGRATION_FAILED', `Migrations post-import impossibles (${detail}) — import annulé${rolledBack ? ', DB précédente restaurée' : `, safety backup conservé (${safety.data.id})`}. Aucun schéma partiel conservé.`);
+      }
       // Même processus (dev-reload sans reboot) : la liste pré-login doit voir
       // les années du zip et la plus récente ouverte devient courante.
       await this.activateImportedYear('import');
@@ -998,7 +1118,10 @@ export class LocalBackupService {
       this.isRestoring = false;
       await this.broadcastDbReplaced('import');
       const { devReload } = this.relaunch('import externe');
-      return ok({ relaunching: true, safetyBackup: safety.data.id, ...(devReload ? { devReload: true as const } : {}) });
+      // Succès : le workDir validate-* issu de previewImport a rempli son rôle —
+      // nettoyage pour ne laisser aucun extrait orphelin (DB + uploads déjà basculés).
+      await fsp.rm(workDir, { recursive: true, force: true }).catch(() => undefined);
+      return ok({ relaunching: true, safetyBackup: safety.data.id, migrated, ...(migrationBackupPath ? { backupPath: migrationBackupPath } : {}), ...(devReload ? { devReload: true as const } : {}) });
     } catch (e) {
       console.error('[LocalBackup] confirmImport:', e);
       this.isRestoring = false;

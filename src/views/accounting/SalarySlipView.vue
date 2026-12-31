@@ -46,8 +46,13 @@ import { jsPDF } from 'jspdf'
 import { ElMessage } from 'element-plus'
 import SalarySlipPreview from '@/components/accounting/SalarySlipPreview.vue'
 import { useAccountingStore } from '@/stores/accountingStore'
+import { useYearStore } from '@/stores/yearStore'
 import { strictInvoke } from '@/utils/ipc'
 import { useCurrency } from '@/composables/useCurrency'
+
+function scopedYear(): string | undefined {
+  try { return useYearStore().currentSchoolYear || undefined } catch { return undefined }
+}
 
 const route = useRoute()
 const store = useAccountingStore()
@@ -80,7 +85,12 @@ async function load(): Promise<void> {
   loading.value = true
   error.value = null
   try {
-    await store.fetchTeacherHours()
+    // Scopé année courante : fetchTeacherHours(month, annee, schoolYear) + id route.
+    const sy = scopedYear()
+    if (!sy) throw new Error('Aucune année en cours — bulletin non chargeable (empty-state)')
+    const now = new Date()
+    const monthKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`
+    await store.fetchTeacherHours(monthKey, now.getFullYear(), sy)
     const s = await strictInvoke<{ name?: string }>('school:get', {})
     schoolName.value = String((s as unknown as { name?: string })?.name ?? '')
     const id = String(route.params.id ?? '')

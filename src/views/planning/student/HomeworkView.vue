@@ -220,6 +220,11 @@ import { ref, onMounted, watch, computed } from 'vue';
 import { ElMessage } from 'element-plus';
 import { Icon } from '@iconify/vue';
 import { useUserStore } from '@/stores/userStore';
+import { useYearStore } from '@/stores/yearStore';
+
+function scopedYear(): string | undefined {
+  try { return useYearStore().currentSchoolYear || undefined; } catch { return undefined; }
+}
 
 interface Grade {
   id: number;
@@ -287,10 +292,11 @@ const formatDate = (date: string) => {
 
 const loadHomework = async () => {
   if (!selectedGrade.value) return;
-  
+
   loading.value = true;
   try {
-    const result = await window.ipcRenderer.invoke('homework:getByGrade', selectedGrade.value);
+    const sy = scopedYear();
+    const result = await window.ipcRenderer.invoke('homework:getByGrade', sy ? { gradeId: selectedGrade.value, schoolYear: sy } : selectedGrade.value);
     
     if (result.success) {
       homework.value = result.data;
@@ -308,7 +314,8 @@ const loadHomework = async () => {
 const loadProfessors = async () => {
   professorsLoading.value = true;
   try {
-    const result: any = await window.ipcRenderer.invoke('professor:all');
+    const sy = scopedYear();
+    const result: any = await window.ipcRenderer.invoke('professor:all', sy ? { schoolYear: sy } : undefined);
     const list = Array.isArray(result) ? result : result?.data;
     if (Array.isArray(list)) {
       professors.value = list.filter((p: any) => Number(p?.id) > 0);
@@ -499,8 +506,9 @@ const showNotifyDialog = async (homework: Homework) => {
   notifyDialogVisible.value = true;
   
   try {
-    // Charger les étudiants de la classe
-    const result = await window.ipcRenderer.invoke('student:getByGrade', homework.grade.id);
+    // Charger les étudiants de la classe — scopé année ({ gradeId, schoolYear }).
+    const sy = scopedYear();
+    const result = await window.ipcRenderer.invoke('student:getByGrade', sy ? { gradeId: homework.grade.id, schoolYear: sy } : homework.grade.id);
     if (result.success) {
       students.value = result.data;
     }

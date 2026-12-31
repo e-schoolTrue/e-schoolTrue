@@ -148,8 +148,10 @@ describe('yearGuard — YEAR_CLOSED', () => {
   })
 
   it('11b. niveau demandé → retour inclut level (sinon clé absente, compat)', async () => {
-    mockYearRepo.findOne.mockResolvedValue({ id: 1, schoolYear: '2024-2025', status: 'active', level: 'PRIMAIRE' })
-    mockYearRepo.find = vi.fn().mockResolvedValue([{ id: 1, schoolYear: '2024-2025', status: 'active', level: 'PRIMAIRE', isCurrent: true }])
+    // RÈGLE DATE : hasOpenYear exige une ouverte COUVRANT today → périodes couvrantes.
+    const coveringPeriods = [{ name: 'Année', start: new Date('2020-09-01'), end: new Date('2035-06-30') }];
+    mockYearRepo.findOne.mockResolvedValue({ id: 1, schoolYear: '2024-2025', status: 'active', level: 'PRIMAIRE', periodConfigurations: coveringPeriods })
+    mockYearRepo.find = vi.fn().mockResolvedValue([{ id: 1, schoolYear: '2024-2025', status: 'active', level: 'PRIMAIRE', isCurrent: true, periodConfigurations: coveringPeriods }])
     const r = await requireYearWritable({ schoolYear: '2024-2025', level: 'PRIMAIRE' })
     expect(r).toEqual({ schoolYear: '2024-2025', forced: false, level: 'PRIMAIRE' })
   })

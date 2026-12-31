@@ -260,6 +260,11 @@ import { ref, computed, onMounted, reactive } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Calendar, User, Clock, Warning, Close } from '@element-plus/icons-vue'
 import { generateSlots, normSlot } from '@/composables/useScheduleSlots'
+import { useYearStore } from '@/stores/yearStore'
+
+function scopedYear(): string | undefined {
+  try { return useYearStore().currentSchoolYear || undefined } catch { return undefined }
+}
 
 // Types
 interface Professor {
@@ -433,11 +438,12 @@ const availableTeachingItems = computed((): TeachingItem[] => {
   return items
 })
 
-// Méthodes API
+// Méthodes API — scopées année courante (données affichées, jamais référentiels).
 const loadProfessors = async () => {
   loading.value = true
   try {
-    const result = await window.ipcRenderer.invoke('professor:all')
+    const sy = scopedYear()
+    const result = await window.ipcRenderer.invoke('professor:all', sy ? { schoolYear: sy } : undefined)
     if (result.success) {
       professors.value = result.data
       generateCourseColors()
@@ -471,7 +477,8 @@ const loadClasses = async () => {
 
 const loadSchedules = async () => {
   try {
-    const result = await window.ipcRenderer.invoke('schedule:all')
+    const sy = scopedYear()
+    const result = await window.ipcRenderer.invoke('schedule:all', sy ? { schoolYear: sy } : undefined)
     if (result.success) {
       schedule.value = result.data
     } else {

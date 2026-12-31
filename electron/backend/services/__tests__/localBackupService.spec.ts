@@ -101,11 +101,15 @@ async function flushImmediate(): Promise<void> {
 function mockDs(queryImpl?: (...args: unknown[]) => Promise<unknown>) {
   const query = vi.fn(async (...args: unknown[]) => (queryImpl ? queryImpl(...args) : undefined));
   const destroy = vi.fn(async () => undefined);
-  vi.spyOn(AppDataSource, 'getInstance').mockReturnValue({
+  const fakeDs = {
     isInitialized: true,
     query: query as unknown as never,
     destroy: destroy as unknown as never,
-  } as never);
+  } as never;
+  vi.spyOn(AppDataSource, 'getInstance').mockReturnValue(fakeDs);
+  // Le swap à froid (replaceDbAndUploads) rouvre la DataSource via reinitialize() :
+  // mock symétrique à restoreAutoMigrate.spec.ts (jamais la vraie SQLite/better-sqlite3).
+  vi.spyOn(AppDataSource, 'reinitialize').mockResolvedValue(fakeDs);
   return { query, destroy };
 }
 
@@ -149,6 +153,10 @@ beforeEach(async () => {
   await fsp.mkdir(uploadsDir(), { recursive: true });
   await fsp.writeFile(path.join(uploadsDir(), 'piece1.pdf'), 'fixture-upload');
   svc = new LocalBackupService();
+  // Neutralise le rejeu auto des migrations post-swap (cause racine backup-20261005) :
+  // couvert en propre par restoreAutoMigrate.spec.ts (succès/échec/rollback réels).
+  vi.spyOn(svc as unknown as { runPostReplaceMigrations: () => Promise<{ ran: string[]; backupPath: string }> }, 'runPostReplaceMigrations')
+    .mockResolvedValue({ ran: [], backupPath: '' });
 });
 
 afterEach(async () => {
@@ -584,12 +592,16 @@ describe('localBackupService chemins destructifs — safety, sync, relaunch, sha
     const res = await svc.restoreBackup('backup-ok.zip', true, { acknowledgeMissingUploads: true, acknowledgeDowngrade: true });
     expect(res.success).toBe(true);
     expect(res.data?.safetyBackup).toBe('pre-restore-1.zip');
+    // Rejeu auto post-swap mocké (runPostReplaceMigrations stub → ran:[]) : `migrated` remonté.
+    expect(res.data?.migrated).toEqual([]);
     // Purge ciblée : seul *_sync_history.json supprimé, config conservée.
     expect(fs.existsSync(path.join(syncHistoryDir(), 'ecole1_sync_history.json'))).toBe(false);
     expect(fs.existsSync(path.join(syncHistoryDir(), 'sync_config.json'))).toBe(true);
     const marker = JSON.parse(await fsp.readFile(path.join(syncHistoryDir(), 'restore_marker.json'), 'utf8'));
     expect(marker.reason).toBe('pre-restore');
     expect(marker.safetyBackup).toBe('pre-restore-1.zip');
+    // Succès : workDir restore-* nettoyé (aucun extrait orphelin).
+    expect((await fsp.readdir(stagingDir())).filter((e) => e.startsWith('restore-'))).toHaveLength(0);
     await flushImmediate();
     expect(electronState.relaunch).toHaveBeenCalledTimes(1);
     expect(electronState.exit).toHaveBeenCalledWith(0);
@@ -613,6 +625,9 @@ describe('localBackupService chemins destructifs — safety, sync, relaunch, sha
     await seedZipWithSidecar('backup-sha-ok.zip', FULL_TABLES.slice(0, 25), 5, true, true);
     const res = await svc.restoreBackup('backup-sha-ok.zip', true, { acknowledgeMissingUploads: true, acknowledgeDowngrade: true });
     expect(res.success).toBe(true);
+    expect(res.data?.migrated).toEqual([]);
+    // Succès : aucun workDir restore-* orphelin.
+    expect((await fsp.readdir(stagingDir())).filter((e) => e.startsWith('restore-'))).toHaveLength(0);
   });
 
   it('sha sidecar altéré → SHA_MISMATCH bloquant + staging nettoyé + flag retombé', async () => {
@@ -650,6 +665,8 @@ describe('localBackupService chemins destructifs — safety, sync, relaunch, sha
     expect(fs.existsSync(path.join(backupsDir(), 'backup-legacy.zip.meta.json'))).toBe(false);
     const res = await svc.restoreBackup('backup-legacy.zip', true, { acknowledgeMissingUploads: true, acknowledgeDowngrade: true });
     expect(res.success).toBe(true);
+    expect(res.data?.migrated).toEqual([]);
+    expect((await fsp.readdir(stagingDir())).filter((e) => e.startsWith('restore-'))).toHaveLength(0);
   });
 
   it('uploads manquants sans ack → NEED_CONFIRM_MISSING_UPLOADS (distinct, bloquant)', async () => {
@@ -665,6 +682,7 @@ describe('localBackupService chemins destructifs — safety, sync, relaunch, sha
     // Avec ack explicite → passe.
     const okRes = await svc.restoreBackup('backup-noupload.zip', true, { acknowledgeMissingUploads: true });
     expect(okRes.success).toBe(true);
+    expect(okRes.data?.migrated).toEqual([]);
   });
 
   it('downgrade sans ack → NEED_CONFIRM_DOWNGRADE (distinct, bloquant)', async () => {
@@ -679,6 +697,7 @@ describe('localBackupService chemins destructifs — safety, sync, relaunch, sha
     expect(blocked.error).toBe('NEED_CONFIRM_DOWNGRADE');
     const okRes = await svc.restoreBackup('backup-old.zip', true, { acknowledgeMissingUploads: true, acknowledgeDowngrade: true });
     expect(okRes.success).toBe(true);
+    expect(okRes.data?.migrated).toEqual([]);
   });
 
   it('confirmImport : staging extérieur → INVALID_STAGING_PATH avant tout safety', async () => {

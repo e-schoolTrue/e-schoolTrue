@@ -217,11 +217,20 @@ describe('T10 role legacy NULL → admin (176) + backup OK', () => {
 // schoolYear data:null → empty-state sans toast
 // ---------------------------------------------------------------------------
 describe('schoolYear getCurrent data:null → empty-state sans toast', () => {
-  it('contrat yearService : ambigu (>1 isCurrent) et vide → success:true data:null, jamais de throw', async () => {
+  it('contrat yearService RÈGLE DATE : hors-plage/vide → success:true data:null, jamais de throw', async () => {
     const src = fs.readFileSync(path.join(process.cwd(), 'electron/backend/services/yearService.ts'), 'utf8');
-    expect(src).toMatch(/flagged\.length > 1/);
+    // Réécriture RÈGLE DATE : en cours ssi today ∈ [start,end] via yearCoversDate — plus de flagged isCurrent.
+    expect(src).not.toMatch(/flagged\.length > 1/);
+    expect(src).toMatch(/RÈGLE DATE/);
+    expect(src).toMatch(/yearCoversDate/);
+    expect(src).toMatch(/Aucune année en cours/);
     expect(src).toMatch(/data: null/);
     expect(src).toMatch(/Jamais de toast|empty-state UI/);
+    // Contrat data:null sans throw couvert par ailleurs : yearDateCurrent (hors-plage → null) + yearManualOnly (boot DB vide → null).
+    const dateSpec = fs.readFileSync(path.join(process.cwd(), 'electron/backend/services/__tests__/yearDateCurrent.spec.ts'), 'utf8');
+    expect(dateSpec).toMatch(/expect\(cur\.data\)\.toBeNull\(\)/);
+    const manualSpec = fs.readFileSync(path.join(process.cwd(), 'electron/backend/services/__tests__/yearManualOnly.spec.ts'), 'utf8');
+    expect(manualSpec).toMatch(/expect\(cur\.data\)\.toBeNull\(\)/);
     // yearStore ne toast que sur YEAR_CLOSED (setActiveYear), jamais sur fetchCurrent/init
     const storeSrc = fs.readFileSync(path.join(process.cwd(), 'src/stores/yearStore.ts'), 'utf8');
     const fetchIdx = storeSrc.indexOf('async function fetchCurrent');

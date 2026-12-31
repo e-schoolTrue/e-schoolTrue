@@ -47,6 +47,7 @@
       :ecole-tels="receipt.ecoleTels"
       :ecole-email="receipt.ecoleEmail"
       :cachet="receipt.cachet"
+      :imputation-order="receipt.imputationOrder"
     />
   </div>
 </template>

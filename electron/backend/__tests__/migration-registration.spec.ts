@@ -62,6 +62,10 @@ describe("migration-registration : toutes les migrations sont branchées", () =>
       "DriftCatchup3177000000000",
       "ThreeLevels1780000000000",
       "ParentTable1790000000000",
+      "ImputationOrder1800000000000",
+      "PaymentConfigsDedupe1810000000000",
+      "TeachingAssignmentSchoolYear1820000000000",
+      "AuditLogRetention1830000000000",
     ]) {
       expect(arr, `const migrations doit contenir ${cls}`).toContain(cls);
     }
@@ -207,7 +211,7 @@ describe("migration-registration : toutes les migrations sont branchées", () =>
       path.join(__dirname, "..", "..", "migration-runner.ts"),
       "utf8"
     );
-    for (const ts of [1700000000000, 1710000000000, 1720000000000, 1730000000000, 1740000000000, 1750000000000, 1760000000000, 1770000000000, 1780000000000, 1790000000000]) {
+    for (const ts of [1700000000000, 1710000000000, 1720000000000, 1730000000000, 1740000000000, 1750000000000, 1760000000000, 1770000000000, 1780000000000, 1790000000000, 1800000000000, 1810000000000, 1820000000000, 1830000000000]) {
       expect(runnerSrc, `KNOWN_MIGRATIONS doit contenir ${ts}`).toContain(String(ts));
     }
     expect(runnerSrc).toContain("DriftCatchup3177000000000");

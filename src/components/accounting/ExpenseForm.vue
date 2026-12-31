@@ -45,6 +45,15 @@ import { safeInvoke } from '@/utils/ipc'
 
 const router = useRouter()
 
+function uuidv4(): string {
+  const c = window.crypto as unknown as { randomUUID?: () => string }
+  if (c?.randomUUID) return c.randomUUID()
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (ch) => {
+    const r = (Math.random() * 16) | 0
+    return (ch === 'x' ? r : (r & 0x3) | 0x8).toString(16)
+  })
+}
+
 const emit = defineEmits<{ saved: [] }>()
 const store = useAccountingStore()
 
@@ -111,7 +120,8 @@ async function submit(): Promise<void> {
   try {
     const justificatif = await uploadJustificatif()
     // La garde mot de passe est appliquée dans le store (createExpense).
-    await store.createExpense({ ...form.value, justificatif, acteur: 'Comptable' })
+    // Clé générée UNE fois : le rejeu store sur verrouillage réutilise le même objet.
+    await store.createExpense({ ...form.value, justificatif, acteur: 'Comptable', idempotencyKey: uuidv4() })
     ElMessage.success('Dépense enregistrée')
     form.value = { date: new Date().toISOString().slice(0, 10), categorie: '', libelle: '', montant: 0, mode: 'Espèces' }
     fileName.value = ''

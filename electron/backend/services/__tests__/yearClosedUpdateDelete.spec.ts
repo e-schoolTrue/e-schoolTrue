@@ -76,12 +76,20 @@ describe('YearService — update/delete closed refusés (YEAR_CLOSED)', () => {
     expect(mockYearRepo.delete).not.toHaveBeenCalled();
   });
 
-  it('delete active → OK (non-régression)', async () => {
+  it('delete active → OK (non-régression, avec confirmYear explicite)', async () => {
     mockYearRepo.findOne.mockResolvedValue(mkYear({ status: 'active' }));
     mockYearRepo.delete.mockResolvedValue({ affected: 1 });
-    const r = await service.deleteYearRepartition(3);
+    const r = await service.deleteYearRepartition(3, { confirmYear: '2023-2024' });
     expect(r.success).toBe(true);
     expect(mockYearRepo.delete).toHaveBeenCalledWith(3);
+  });
+
+  it('delete active sans confirmYear → CONFIRMATION_REQUIRED, delete jamais appelé', async () => {
+    mockYearRepo.findOne.mockResolvedValue(mkYear({ status: 'active' }));
+    const r = await service.deleteYearRepartition(3);
+    expect(r.success).toBe(false);
+    expect(r.error).toBe('CONFIRMATION_REQUIRED');
+    expect(mockYearRepo.delete).not.toHaveBeenCalled();
   });
 
   it('delete inexistant → not found', async () => {

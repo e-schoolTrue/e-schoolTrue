@@ -46,7 +46,8 @@ describe('AuditLogService', () => {
       save: vi.fn(async (e: any) => e),
       count: vi.fn().mockResolvedValue(0),
       remove: vi.fn().mockResolvedValue(undefined),
-      createQueryBuilder: vi.fn(),
+      query: vi.fn().mockResolvedValue(undefined),
+      createQueryBuilder: vi.fn(() => createMockQb({ execute: vi.fn().mockResolvedValue({ affected: 0 }) })),
     }
 
     mockDataSource = {
@@ -157,7 +158,7 @@ describe('AuditLogService', () => {
     expect(result.total).toBe(7)
   })
 
-  it('4. list converts Date from/to into sqlite local format', async () => {
+  it('4. list converts Date from/to into sqlite UTC format (B2, TZ-independent)', async () => {
     const qb = createMockQb()
     mockRepo.createQueryBuilder.mockReturnValue(qb)
 
@@ -170,8 +171,13 @@ describe('AuditLogService', () => {
       },
     })
 
-    expect(qb.andWhere).toHaveBeenCalledWith('audit_log.createdAt >= :from', { from: '2026-01-15 08:05:09' })
-    expect(qb.andWhere).toHaveBeenCalledWith('audit_log.createdAt <= :to', { to: '2026-02-02 23:59:59' })
+    // B2 : référentiel UTC unique — l'attendu est calculé en UTC pour passer
+    // sous n'importe quelle TZ système (ex. Africa/Casablanca).
+    const pad = (n: number) => String(n).padStart(2, '0')
+    const utc = (d: Date) =>
+      `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}`
+    expect(qb.andWhere).toHaveBeenCalledWith('audit_log.createdAt >= :from', { from: utc(new Date(2026, 0, 15, 8, 5, 9)) })
+    expect(qb.andWhere).toHaveBeenCalledWith('audit_log.createdAt <= :to', { to: utc(new Date(2026, 1, 2, 23, 59, 59)) })
   })
 
   it('5. list without filters skips where clauses and uses default page/pageSize', async () => {
@@ -189,8 +195,8 @@ describe('AuditLogService', () => {
   // -------------------------------------------------------------------------
   // init() – retention + max rows
   // -------------------------------------------------------------------------
-  it('6. init deletes entries older than the retention window (365 days)', async () => {
-    const deleteQb = createMockQb()
+  it('6. init purges entries older than the 7-day sliding window', async () => {
+    const deleteQb = createMockQb({ execute: vi.fn().mockResolvedValue({ affected: 0 }) })
     mockRepo.count.mockResolvedValue(100)
     mockRepo.createQueryBuilder.mockReturnValue(deleteQb)
 
@@ -198,17 +204,29 @@ describe('AuditLogService', () => {
 
     expect(deleteQb.delete).toHaveBeenCalled()
     expect(deleteQb.where).toHaveBeenCalledWith(
-      'createdAt < :cutoff',
+      expect.stringContaining(':cutoff'),
       expect.objectContaining({ cutoff: expect.any(String) })
     )
     const cutoff = deleteQb.where.mock.calls[0][1].cutoff as string
     expect(cutoff).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/)
     const parsed = new Date(cutoff.replace(' ', 'T'))
     const diffDays = (Date.now() - parsed.getTime()) / 86400000
-    expect(diffDays).toBeGreaterThan(364)
-    expect(diffDays).toBeLessThan(366.1)
+    expect(diffDays).toBeGreaterThan(6)
+    expect(diffDays).toBeLessThan(8.1)
     expect(deleteQb.execute).toHaveBeenCalled()
     expect(mockRepo.remove).not.toHaveBeenCalled()
+  })
+
+  it('6b. init ensures the retention index IDX_audit_log_createdAt (idempotent)', async () => {
+    const deleteQb = createMockQb({ execute: vi.fn().mockResolvedValue({ affected: 0 }) })
+    mockRepo.count.mockResolvedValue(0)
+    mockRepo.createQueryBuilder.mockReturnValue(deleteQb)
+
+    await service.init()
+
+    expect(mockRepo.query).toHaveBeenCalledWith(
+      expect.stringContaining('IDX_audit_log_createdAt')
+    )
   })
 
   it('7. init culls oldest rows when count exceeds the max (100 000)', async () => {
@@ -239,5 +257,112 @@ describe('AuditLogService', () => {
     mockRepo.createQueryBuilder.mockReturnValue(deleteQb)
 
     await expect(service.init()).resolves.toBeUndefined()
+  })
+
+  // -------------------------------------------------------------------------
+  // purge() – rétention 7j par chunks, fire-and-forget depuis record()
+  // -------------------------------------------------------------------------
+  it('10. record triggers purge fire-and-forget before insert without blocking', async () => {
+    const purgeSpy = vi.spyOn(service, 'purge').mockResolvedValue(undefined)
+    mockRepo.create.mockImplementation((data: any) => data)
+
+    await service.record({
+      action: 'create',
+      targetEntity: 'Student',
+      summary: 'création élève',
+      actor: null,
+    })
+    // purge() est fire-and-forget : laisse un tick pour son démarrage
+    await new Promise((r) => setTimeout(r, 0))
+
+    expect(purgeSpy).toHaveBeenCalledTimes(1)
+    expect(mockRepo.save).toHaveBeenCalledTimes(1)
+    // l'insert ne doit pas attendre la purge : save appelé même si purge lente
+    purgeSpy.mockRestore()
+  })
+
+  it('11. purge deletes by chunks while a full chunk is removed', async () => {
+    const deleteQb = createMockQb({
+      execute: vi
+        .fn()
+        .mockResolvedValueOnce({ affected: 1000 })
+        .mockResolvedValueOnce({ affected: 1000 })
+        .mockResolvedValueOnce({ affected: 12 }),
+    })
+    mockRepo.createQueryBuilder.mockReturnValue(deleteQb)
+
+    await service.purge()
+
+    expect(deleteQb.execute).toHaveBeenCalledTimes(3)
+    for (const call of deleteQb.where.mock.calls) {
+      expect(String(call[0])).toContain('LIMIT 1000')
+      expect(call[1]).toEqual(expect.objectContaining({ cutoff: expect.any(String) }))
+    }
+  })
+
+  it('12. purge uses the 7-day UTC cutoff base (toSqliteDate, B2)', async () => {
+    const deleteQb = createMockQb({ execute: vi.fn().mockResolvedValue({ affected: 0 }) })
+    mockRepo.createQueryBuilder.mockReturnValue(deleteQb)
+
+    await service.purge()
+
+    const cutoff = deleteQb.where.mock.calls[0][1].cutoff as string
+    expect(cutoff).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/)
+    const parsed = new Date(cutoff.replace(' ', 'T'))
+    const diffDays = (Date.now() - parsed.getTime()) / 86400000
+    expect(diffDays).toBeGreaterThan(6)
+    expect(diffDays).toBeLessThan(8.1)
+  })
+
+  it('13. purge is skipped during restore and never throws', async () => {
+    ;(globalThis as any).localBackupService = { isRestoreInProgress: () => true }
+    const deleteQb = createMockQb()
+    mockRepo.createQueryBuilder.mockReturnValue(deleteQb)
+    try {
+      await expect(service.purge()).resolves.toBeUndefined()
+      expect(mockRepo.createQueryBuilder).not.toHaveBeenCalled()
+    } finally {
+      delete (globalThis as any).localBackupService
+    }
+  })
+
+  it('14. record skips purge during restore and queues instead of inserting', async () => {
+    ;(globalThis as any).localBackupService = { isRestoreInProgress: () => true }
+    const purgeSpy = vi.spyOn(service, 'purge')
+    try {
+      await service.record({
+        action: 'system',
+        targetEntity: 'Backup',
+        summary: 'restore en cours',
+        actor: null,
+      })
+      await new Promise((r) => setTimeout(r, 0))
+      expect(purgeSpy).not.toHaveBeenCalled()
+      expect(mockRepo.save).not.toHaveBeenCalled()
+    } finally {
+      delete (globalThis as any).localBackupService
+      purgeSpy.mockRestore()
+      const { clearPendingAuditsForTests } = await import('../auditLogService')
+      clearPendingAuditsForTests()
+    }
+  })
+
+  it('15. purge swallows errors and record still inserts', async () => {
+    const purgeSpy = vi.spyOn(service, 'purge').mockRejectedValue(new Error('purge down'))
+    mockRepo.create.mockImplementation((data: any) => data)
+    try {
+      await expect(
+        service.record({
+          action: 'login',
+          targetEntity: 'User',
+          summary: 'connexion',
+          actor: null,
+        })
+      ).resolves.toBeUndefined()
+      await new Promise((r) => setTimeout(r, 0))
+      expect(mockRepo.save).toHaveBeenCalled()
+    } finally {
+      purgeSpy.mockRestore()
+    }
   })
 })

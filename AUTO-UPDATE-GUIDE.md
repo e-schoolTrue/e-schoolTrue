@@ -76,6 +76,31 @@ La fonctionnalité de mise à jour automatique utilise `electron-updater` pour v
 
 ## Dépannage
 
+### Fix 1.2.3 — NSIS « Eschool ne peut pas être fermé »
+
+Cause : sans `requestSingleInstanceLock`, `autoUpdater.quitAndInstall()` pouvait
+relancer un 2ᵉ process pendant que l'installeur NSIS (assisté, `oneClick:false`)
+tentait de remplacer `Eschool.exe` → l'exe restait verrouillé et l'installeur
+abandonnait. Sans `guid` stable, l'UpgradeCode pouvait aussi changer entre builds.
+
+Correctif (v1.2.3) :
+- `electron/main.ts` : `app.requestSingleInstanceLock()` en tête ; le 2ᵉ process
+  `app.quit()` immédiatement ; handler `second-instance` → restore/show/focus
+  la fenêtre primaire. `install-update` → `quitAndInstall(false, true)`.
+- `build/installer.nsh` (via `nsis.include`) : `customInit` détecte `Eschool.exe`
+  (nsProcess), `taskkill /IM` (WM_CLOSE) + `Sleep 3000`, fallback
+  `taskkill /F /IM` + `Sleep 2000`, boucle retry ×5 puis MessageBox manuelle.
+- `electron-builder.json5` : `nsis.guid` figé (`7c9e2c4a-…-5e6f`),
+  `runAfterFinish:false`, `differentialPackage:false` (full nupkg 1.2.3),
+  `deleteAppDataOnUninstall:false` conservé → `%APPDATA%/eschool/database.db`
+  jamais effacée.
+
+Build : `npx electron-builder --win --publish never` (depuis 1.2.3).
+Workaround user si l'erreur persiste sur une vieille version : fermer eSchool
+(clic droit barre des tâches → Quitter, vérifier qu'aucun `Eschool.exe` ne reste
+dans le Gestionnaire des tâches), relancer l'installeur 1.2.3, ne jamais
+supprimer `%APPDATA%\eschool\database.db`.
+
 ### Problèmes courants
 
 - **Les mises à jour ne sont pas détectées** :

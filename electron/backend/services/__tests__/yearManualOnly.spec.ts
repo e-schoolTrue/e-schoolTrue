@@ -124,13 +124,13 @@ describe('Demande 1 — année manuelle uniquement (pas d\'auto-création)', () 
     expect(created.data?.schoolYear).toBe('2025-2026')
     expect(mockYearRepo.save).toHaveBeenCalledTimes(1)
 
-    // setCurrent manuel (IPC yearRepartition:setCurrent conservé).
+    // setCurrent manuel (IPC yearRepartition:setCurrent conservé, RÈGLE DATE : today ∈ plage).
     const target = mkYear({ id: 7, schoolYear: '2025-2026', isCurrent: false })
     mockYearRepo.findOne.mockResolvedValue(target)
     mockYearRepo.createQueryBuilder.mockReturnValue({
       update: () => ({ set: () => ({ execute: vi.fn().mockResolvedValue(undefined) }) }),
     })
-    const sw = await service.setCurrentYearRepartition(7)
+    const sw = await service.setCurrentYearRepartition(7, new Date('2025-03-01T12:00:00'))
     expect(sw.success).toBe(true)
     expect(sw.data?.id).toBe(7)
   })

@@ -58,10 +58,13 @@ onMounted(async () => {
 
 const saveStudent = async (studentData: IStudentData) => {
   try {
-    
+    // Création 100% explicite : année = année courante affichée (login/store),
+    // jamais de duplication silencieuse — un seul `save-student` par clic.
+    const effectiveYear = currentSchoolYear.value || studentData.schoolYear || '';
     // Préparation des données pour l'envoi
     const preparedData = {
       ...studentData,
+      schoolYear: effectiveYear,
       documents: studentData.documents || [],
       photo: studentData.photo || null
     };
@@ -92,10 +95,12 @@ const handleFileLoaded = async (students: IStudentData[]) => {
   
   let successCount = 0;
   let errorCount = 0;
+  let defaultedYearCount = 0;
   
   try {
     for (const student of students) {
       try {
+        if (!student.schoolYear) defaultedYearCount++;
         // Préparer tous les champs requis avec des valeurs par défaut si nécessaire
         const preparedData = {
           // Champs obligatoires (nettoyer les espaces)
@@ -116,8 +121,9 @@ const handleFileLoaded = async (students: IStudentData[]) => {
           famillyPhone: (student.famillyPhone || '').trim(),
           personalPhone: (student.personalPhone || '').trim(),
           sex: convertSex(student.sex),
+          // Repli tracé : student-file ne devine plus l'année civile ;
+          // l'année du login (affichée) s'applique — comptée puis annoncée.
           schoolYear: student.schoolYear || currentSchoolYear.value,
-          
           // Champs vides/null
           documents: [],
           photo: null
@@ -152,6 +158,9 @@ const handleFileLoaded = async (students: IStudentData[]) => {
     }
     
     // Résumé de l'importation
+    if (defaultedYearCount > 0 && currentSchoolYear.value) {
+      ElMessage.warning(`${defaultedYearCount} ligne(s) sans année → affectée(s) à ${currentSchoolYear.value} (année du login, à vérifier)`);
+    }
     if (successCount > 0) {
       ElMessage.success(`Importation terminée : ${successCount} étudiant(s) importé(s) avec succès`);
     }
@@ -195,6 +204,15 @@ const getCurrentSchoolYear = (): string => {
 
 <template>
   <el-card :shadow="'hover'" style="border-radius: 8px;">
+    <!-- Année courante affichée : la création explicite seule utilise cette année. -->
+    <el-alert
+      v-if="currentSchoolYear"
+      type="info"
+      :closable="false"
+      show-icon
+      :title="`Inscription en année ${currentSchoolYear} — création manuelle uniquement`"
+      style="margin-bottom: 12px"
+    />
     <el-row :gutter="20" class="main-container">
       <el-col :span="6" class="section-container">
         <FileUploader 

@@ -141,7 +141,7 @@ describe('reçu CASY — invariants maquette (sans navigateur)', () => {
       'Octobre', 'Novembre', 'Décembre', 'Janvier', 'Février', 'Mars', 'Avril', 'Mai', 'Juin',
     ])
     expect(resolveImputationOrder(src, 'LAST_FIRST')).toEqual([
-      'Juin', 'Mai', 'Avril', 'Mars', 'Février', 'Janvier', 'Décembre', 'Novembre', 'Octobre',
+      'Juin', 'Octobre', 'Novembre', 'Décembre', 'Janvier', 'Février', 'Mars', 'Avril', 'Mai',
     ])
     expect(resolveImputationOrder(src, 'LAST2_THEN_FIRST')).toEqual([
       'Juin', 'Mai', 'Octobre', 'Novembre', 'Décembre', 'Janvier', 'Février', 'Mars', 'Avril',

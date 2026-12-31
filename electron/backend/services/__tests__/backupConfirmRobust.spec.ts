@@ -99,6 +99,8 @@ beforeEach(async () => {
   // Neutralise le remplacement à froid + curseurs (effets de bord disque/process).
   vi.spyOn(svc as any, 'replaceDbAndUploads').mockResolvedValue(undefined);
   vi.spyOn(svc as any, 'invalidateSyncCursors').mockResolvedValue(undefined);
+  // Neutralise le rejeu auto des migrations post-swap (couvert par restoreAutoMigrate.spec.ts).
+  vi.spyOn(svc as any, 'runPostReplaceMigrations').mockResolvedValue({ ran: [], backupPath: '' });
 });
 
 afterEach(async () => {

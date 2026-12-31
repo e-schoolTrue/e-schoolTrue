@@ -98,8 +98,18 @@ const navigateToProfessorPayments = () => {
 };
 
 // --- Logic ---
-// Verrou année scolaire : requêtes scopées sur l'année du menu (`YearSwitcher`).
-// Paie profs / absences restent civiles (mois de paie, dates planning) — non touchées.
+// Verrou année scolaire : TOUTES les requêtes sont scopées sur l'année du menu
+// (`YearSwitcher` → `yearStore.currentSchoolYear`), jamais global.
+// - dashboard:stats / paymentStats / professorPaymentStats / absenceStats :
+//   `schoolYear` obligatoire côté contrat (défaut année courante serveur).
+// - `professor:all` : annuaire global filtré par le backend sur les profs
+//   RÉAFFECTÉS de l'année (TeachingAssignment.schoolYear STRICT) — palette distincte.
+// - totalClasses reste global (référentiel partagé GradeEntity, pas une donnée
+//   d'inscription). Compteurs élèves déjà scopés.
+// - 140 élèves affichés en 2026-2027 = 140 lignes T_student.schoolYear='2026-2027'
+//   en DB, polluées par l'ancien bug `updateStudent` (bascule silencieuse vers
+//   l'année courante, cf. garde newYearEmptyGuard) — PAS un auto-remplissage :
+//   voir scripts SQL docs/diagnostic-annee-2026-2027.sql (diagnostic + nettoyage).
 const loadDashboardStats = async () => {
   let loginSchoolYear: string | undefined;
   try {
@@ -113,9 +123,9 @@ const loadDashboardStats = async () => {
       window.ipcRenderer.invoke('dashboard:stats', yearArg),
       window.ipcRenderer.invoke('school:get'),
       window.ipcRenderer.invoke('dashboard:paymentStats', yearArg),
-      window.ipcRenderer.invoke('dashboard:professorPaymentStats'),
-      window.ipcRenderer.invoke('dashboard:absenceStats'),
-      window.ipcRenderer.invoke('professor:all')
+      window.ipcRenderer.invoke('dashboard:professorPaymentStats', yearArg),
+      window.ipcRenderer.invoke('dashboard:absenceStats', yearArg),
+      window.ipcRenderer.invoke('professor:all', yearArg)
     ]);
 
     const [statsResult, schoolResult, paymentStats, professorPaymentStats, absenceStats, profResult] = results.map((r: any) =>
@@ -367,7 +377,7 @@ onMounted(() => {
 </script>
 
 <template>
-  <el-scrollbar height="100vh" wrap-class="dashboard-scroll">
+  <el-scrollbar height="100%" wrap-class="dashboard-scroll">
     <div class="dashboard-container">
         
       <!-- Header Section -->
@@ -590,11 +600,16 @@ onMounted(() => {
 </template>
 
 <style scoped>
-/* Layout Global */
+/* Layout Global — remplit .home-view-scroll (flex:1, height:calc(100vh-60px)).
+   height:100% (pas 100vh) évite le double viewport menu + contenu. */
+:deep(.el-scrollbar) {
+  height: 100%;
+}
 .dashboard-container {
   padding: 30px 30px 60px;
   background-color: #f5f7fa; /* Gris très léger premium */
-  min-height: 100vh;
+  min-height: 100%;
+  box-sizing: border-box;
   font-family: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
 }
 

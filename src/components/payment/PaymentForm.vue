@@ -6,8 +6,8 @@
       </template>
       <div class="form-grid">
         <el-form-item label="Montant" prop="amount">
-          <el-input-number v-model="form.amount" :min="0" :max="configData?.annualAmount || 0" :step="getInstallmentAmount()" class="full-width"/>
-          <div class="help-text">Max: <currency-display :amount="configData?.annualAmount || 0" /></div>
+          <el-input-number v-model="form.amount" :min="0" :max="remaining" :step="getInstallmentAmount()" class="full-width"/>
+          <div class="help-text">Max (reste à payer): <currency-display :amount="remaining" /></div>
         </el-form-item>
 
         <el-form-item label="Type de paiement" prop="paymentType">
@@ -41,7 +41,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed } from 'vue';
+import { ref, computed, onMounted, watch } from 'vue';
 import { ElMessage } from 'element-plus';
 import CurrencyDisplay from '@/components/common/CurrencyDisplay.vue';
 import { ensureUnlock, isAccountingLockError, isNoSecretError, mapAccountingError } from '@/composables/useAccountingGuard';
@@ -75,11 +75,15 @@ interface Props {
     firstname: string;
     lastname: string;
     matricule: string;
+    grade?: { id?: number | string } | null;
+    gradeId?: number | string | null;
   };
   configData?: {
     annualAmount: number;
     installments: number;
   };
+  /** Repli si studentData.grade absent (même priorité que StudentPaymentView). */
+  gradeId?: number | string | null;
 }
 
 const props = defineProps<Props>();
@@ -95,6 +99,42 @@ const form = ref({
 
 const isSubmitting = ref(false);
 const requiredReferenceRule = { required: true, message: 'Référence requise', trigger: 'blur' };
+
+// GARDE ANTI-DEPASSEMENT UX : reste réel chargé via payment:getByStudent (totalRemaining).
+// Repli annualAmount si lecture impossible (jamais de mock, jamais de dépassement silencieux).
+const totalRemaining = ref<number | null>(null);
+const remaining = computed(() => {
+  if (typeof totalRemaining.value === 'number') return Math.max(0, totalRemaining.value);
+  return Math.max(0, Number(props.configData?.annualAmount ?? 0));
+});
+
+const loadRemaining = async () => {
+  totalRemaining.value = null;
+  try {
+    if (!props.studentData?.id) return;
+    // Scopé année du menu (`payment:getByStudent` accepte { studentId, schoolYear }).
+    const sy = useYearStore().currentSchoolYear || undefined;
+    const arg = sy ? { studentId: props.studentData.id, schoolYear: sy } : props.studentData.id;
+    const data = await strictInvoke<{
+      totalRemaining?: number; totalDue?: number; totalPaid?: number;
+    }>('payment:getByStudent', arg);
+    const has = (k: string) => data != null && typeof data === 'object' && k in (data as Record<string, unknown>);
+    if (has('totalRemaining')) {
+      const r = Number((data as Record<string, unknown>)?.totalRemaining);
+      if (Number.isFinite(r)) totalRemaining.value = Math.max(0, r);
+    } else if (has('totalDue') || has('totalPaid')) {
+      const du = Number((data as Record<string, unknown>)?.totalDue ?? 0);
+      const paye = Number((data as Record<string, unknown>)?.totalPaid ?? 0);
+      if (Number.isFinite(du) || Number.isFinite(paye)) totalRemaining.value = Math.max(0, du - paye);
+    }
+    // Sinon : repli annualAmount via `remaining` (réponse sans montants, ex. mocks).
+  } catch {
+    /* repli annualAmount via `remaining` : pas de toast ici, le submit affichera l'erreur exacte */
+  }
+};
+
+onMounted(() => { void loadRemaining(); });
+watch(() => props.studentData?.id, () => { void loadRemaining(); });
 
 const getInstallmentAmount = () => {
   if (props.configData?.annualAmount && props.configData?.installments) {
@@ -126,6 +166,12 @@ const submitForm = async () => {
     return;
   }
 
+  // GARDE ANTI-DEPASSEMENT UX (identique backend OVERPAYMENT).
+  if (Number(form.value.amount) > remaining.value) {
+    ElMessage.error(`Dépassement refusé : reste ${remaining.value}`);
+    return;
+  }
+
   isSubmitting.value = true;
   try {
     const now = new Date();
@@ -136,13 +182,19 @@ const submitForm = async () => {
     // pour cash_movements.reference/movementDate côté backend. Jamais de perte silencieuse.
     const refTag = form.value.reference?.trim() ? `[Réf: ${form.value.reference.trim()}]` : '';
     const enrichedNotes = [form.value.notes?.trim(), refTag].filter(Boolean).join(' | ') || undefined;
-    // Fige l'ordre d'imputation au paiement (live → défaut) ; backend le reporte en comment.
+    // Fige l'ordre d'imputation au paiement (grade élève → défaut, best effort).
+    // Scopé année du login : sinon le backend résout l'année courante serveur,
+    // qui peut différer de l'année de travail (reçu d'un autre millésime).
     const { fetchLiveImputationOrder, formatImputationTag } = await import('@/composables/useImputationOrder');
-    const frozenOrder = await fetchLiveImputationOrder().catch(() => 'FIRST_FIRST' as const);
+    const studentGradeId = (props.studentData as { grade?: { id?: unknown }; gradeId?: unknown })?.grade?.id
+      ?? (props.studentData as { gradeId?: unknown })?.gradeId
+      ?? props.gradeId;
+    const frozenOrder = await fetchLiveImputationOrder(studentGradeId, loginSchoolYear || undefined).catch(() => 'FIRST_FIRST' as const);
     const imputationTag = formatImputationTag(frozenOrder);
     const commentWithOrder = [enrichedNotes, imputationTag].filter(Boolean).join(' | ') || undefined;
     const paymentData = {
       studentId: props.studentData.id,
+      gradeId: Number(studentGradeId) || undefined,
       amount: Number(form.value.amount),
       // Type métier par défaut (le formulaire ne saisit que le mode).
       paymentType: 'tuition',
@@ -196,6 +248,7 @@ const submitForm = async () => {
         reference: '',
         notes: ''
       };
+      await loadRemaining();
     } else {
       throw new Error("Erreur lors de l'enregistrement du paiement");
     }

@@ -65,6 +65,8 @@ export interface IProfessorServiceParams {
             classId?: number;
             courseId?: number;
             gradeIds?: number[];
+            /** Année de l'affectation (réinscription prof manuelle). Défaut backend : année courante. */
+            schoolYear?: string;
         };
     };
     updateProfessor: {
@@ -81,6 +83,8 @@ export interface IProfessorServiceParams {
                 classId?: number;
                 courseId?: number | null;
                 gradeIds?: string | number[];
+                /** Année de la réaffectation manuelle. Défaut backend : année courante. */
+                schoolYear?: string;
             };
         };
     };

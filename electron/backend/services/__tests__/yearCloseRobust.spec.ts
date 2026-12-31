@@ -108,13 +108,13 @@ describe('YearService — clôture robuste (lecture seule + reopen + bascule)', 
     expect(saved.status).toBe('active');
     expect(saved.closedAt).toBeNull();
 
-    // Bascule : la rouverte redevient courante.
+    // Bascule : la rouverte redevient courante (RÈGLE DATE : today ∈ plage).
     mockYearRepo.findOne.mockResolvedValue(mkYear({ id: 1, status: 'active', isCurrent: false }));
     mockYearRepo.createQueryBuilder.mockReturnValue({
       update: () => ({ set: () => ({ execute: vi.fn().mockResolvedValue(undefined) }) }),
     });
     mockYearRepo.find.mockResolvedValue([{ ...mkYear(), id: 1, isCurrent: true }]);
-    const sw = await service.setCurrentYearRepartition(1);
+    const sw = await service.setCurrentYearRepartition(1, new Date('2025-03-01T12:00:00'));
     expect(sw.success).toBe(true);
     expect(sw.data?.id).toBe(1);
   });

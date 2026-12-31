@@ -297,7 +297,7 @@ onMounted(charger)
 </script>
 
 <style scoped>
-.pay-page { padding: 20px 20px 48px; background: var(--app-page-bg-color, #f5f5f5); min-height: calc(100vh - 70px); box-sizing: border-box; }
+.pay-page { padding: 20px 20px 48px; background: var(--app-page-bg-color, #f5f5f5); height: calc(100vh - 70px); overflow-y: auto; box-sizing: border-box; }
 .pay-head { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
 .pay-head h1 { margin: 0; font-size: 22px; }
 .pay-head p { margin: 4px 0 0; color: var(--el-text-color-secondary); }

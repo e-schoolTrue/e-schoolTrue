@@ -101,6 +101,15 @@ export class ConfigNoteService {
                     error: "VALIDATION_ERROR"
                 };
             }
+            // STRICT année : schoolYear absent → courante + warn ; invalide → VALIDATION.
+            // period (Trimestre/Semestre) n'est JAMAIS une année.
+            let sySave: string;
+            try {
+                const { resolveStrictSchoolYear } = await import("../lib/yearGuard");
+                sySave = await resolveStrictSchoolYear((params as any)?.schoolYear ?? (params as any)?.school_year, "grade-config:save");
+            } catch (e) {
+                return { success: false, data: null, message: e instanceof Error ? e.message : "Année scolaire invalide", error: "VALIDATION" };
+            }
 
             const dataSource = AppDataSource.getInstance();
 
@@ -108,14 +117,15 @@ export class ConfigNoteService {
             const normLevel = normalizeSchoolLevel((params as any).level);
             const normPeriod = normalizePeriodName((params as any).period) || null;
             const result = await dataSource.transaction(async (manager) => {
-                // Chercher config existante pour ce contexte précis (niveau + période inclus)
+                // Chercher config existante pour ce contexte précis (niveau + période + année inclus)
                 let existingConfig = await manager.findOne(GradingConfigEntity, {
                     where: {
                         schoolId: params.schoolId,
                         classId: params.classId ?? IsNull(),
                         subjectId: params.subjectId ?? IsNull(),
                         level: normLevel ?? IsNull(),
-                        period: normPeriod ?? IsNull()
+                        period: normPeriod ?? IsNull(),
+                        schoolYear: sySave,
                     },
                     relations: ["categories"]
                 });
@@ -128,6 +138,7 @@ export class ConfigNoteService {
                     existingConfig.subjectId = params.subjectId ?? null;
                     existingConfig.level = normLevel;
                     existingConfig.period = normPeriod;
+                    existingConfig.schoolYear = sySave;
                 }
 
                 // Mise à jour des champs
@@ -191,7 +202,21 @@ export class ConfigNoteService {
      * mêmes paliers globaux (level NULL, compat legacy).
      * `period` est normalisé (trim/casse) avant comparaison.
      */
-    async getApplicableConfig(params: IGetConfigParams): Promise<IConfigServiceResponse<IFormattedConfig>> {
+    async getApplicableConfig(params: IGetConfigParams & { schoolYear?: string }): Promise<IConfigServiceResponse<IFormattedConfig>> {
+        // STRICT année : absent → courante + warn ; invalide → VALIDATION.
+        // period (Trimestre/Semestre) n'est JAMAIS une année.
+        let syGet: string;
+        try {
+            const { resolveStrictSchoolYear } = await import("../lib/yearGuard");
+            syGet = await resolveStrictSchoolYear((params as any)?.schoolYear ?? (params as any)?.school_year, "grade-config:get");
+        } catch (e) {
+            return { success: false, data: null, message: e instanceof Error ? e.message : "Année scolaire invalide", error: "VALIDATION" };
+        }
+        let scopedSchoolYear: string | null = syGet;
+        try {
+            const { schoolYearMatchValues } = await import("../lib/schoolYear");
+            void schoolYearMatchValues(syGet);
+        } catch { /* best-effort */ }
         try {
             let config: GradingConfigEntity | null = null;
             let contextLevel: 'school' | 'class' | 'subject' = 'school';
@@ -200,39 +225,46 @@ export class ConfigNoteService {
 
             // Helper: cherche config avec period en priorité, fallback sans period.
             // `levelScope` : niveau demandé puis NULL global (jamais un autre niveau).
+            // Année : canon exact d'abord, repli legacy NULL (compat) — jamais une autre année.
             const findConfig = async (where: any): Promise<GradingConfigEntity | null> => {
-                // Sans niveau demandé : comportement historique (toutes lignes,
-                // période d'abord). Avec niveau : chaque palier teste niveau
-                // exact puis global, période spécifique puis sans période.
-                if (!reqLevel) {
-                    if (reqPeriod) {
-                        const withPeriod = await this.configRepository.findOne({
-                            where: { ...where, period: reqPeriod },
+                const withYear = async (extra: any): Promise<GradingConfigEntity | null> => {
+                    // Sans niveau demandé : comportement historique (toutes lignes,
+                    // période d'abord). Avec niveau : chaque palier teste niveau
+                    // exact puis global, période spécifique puis sans période.
+                    if (!reqLevel) {
+                        if (reqPeriod) {
+                            const withPeriod = await this.configRepository.findOne({
+                                where: { ...where, ...extra, period: reqPeriod },
+                                relations: ["categories"]
+                            });
+                            if (withPeriod) return withPeriod;
+                        }
+                        return await this.configRepository.findOne({
+                            where: { ...where, ...extra, period: IsNull() },
                             relations: ["categories"]
                         });
-                        if (withPeriod) return withPeriod;
                     }
-                    return await this.configRepository.findOne({
-                        where: { ...where, period: IsNull() },
-                        relations: ["categories"]
-                    });
-                }
-                for (const lv of [reqLevel, null]) {
-                    const scoped = { ...where, level: lv ?? IsNull() };
-                    if (reqPeriod) {
-                        const withPeriod = await this.configRepository.findOne({
-                            where: { ...scoped, period: reqPeriod },
+                    for (const lv of [reqLevel, null]) {
+                        const scoped = { ...where, ...extra, level: lv ?? IsNull() };
+                        if (reqPeriod) {
+                            const withPeriod = await this.configRepository.findOne({
+                                where: { ...scoped, period: reqPeriod },
+                                relations: ["categories"]
+                            });
+                            if (withPeriod) return withPeriod;
+                        }
+                        const noPeriod = await this.configRepository.findOne({
+                            where: { ...scoped, period: IsNull() },
                             relations: ["categories"]
                         });
-                        if (withPeriod) return withPeriod;
+                        if (noPeriod) return noPeriod;
                     }
-                    const noPeriod = await this.configRepository.findOne({
-                        where: { ...scoped, period: IsNull() },
-                        relations: ["categories"]
-                    });
-                    if (noPeriod) return noPeriod;
-                }
-                return null;
+                    return null;
+                };
+                void scopedSchoolYear;
+                const hit = await withYear({ schoolYear: syGet });
+                if (hit) return hit;
+                return withYear({ schoolYear: IsNull() });
             };
 
             // A. Priorité 1: Config spécifique Matière + Classe (+ Niveau)
@@ -306,6 +338,13 @@ export class ConfigNoteService {
      * Utile pour l'édition
      */
     async getExactConfig(params: IGetConfigParams): Promise<IConfigServiceResponse<IFormattedConfig>> {
+        let syExact: string;
+        try {
+            const { resolveStrictSchoolYear } = await import("../lib/yearGuard");
+            syExact = await resolveStrictSchoolYear((params as any)?.schoolYear ?? (params as any)?.school_year, "grade-config:getExact");
+        } catch (e) {
+            return { success: false, data: null, message: e instanceof Error ? e.message : "Année scolaire invalide", error: "VALIDATION" };
+        }
         try {
             const normLevel = normalizeSchoolLevel((params as any).level);
             const normPeriod = normalizePeriodName((params as any).period) || null;
@@ -315,7 +354,8 @@ export class ConfigNoteService {
                     classId: params.classId ?? IsNull(),
                     subjectId: params.subjectId ?? IsNull(),
                     level: normLevel ?? IsNull(),
-                    period: normPeriod ?? IsNull()
+                    period: normPeriod ?? IsNull(),
+                    schoolYear: syExact,
                 },
                 relations: ["categories"]
             });

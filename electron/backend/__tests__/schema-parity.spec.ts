@@ -92,6 +92,11 @@ import { RoleLegacyFix1760000000000 } from '../../migrations/1760000000000-RoleL
 import { DriftCatchup3177000000000 } from '../../migrations/1770000000000-DriftCatchup3';
 import { ThreeLevels1780000000000 } from '../../migrations/1780000000000-ThreeLevels';
 import { ParentTable1790000000000 } from '../../migrations/1790000000000-ParentTable';
+import { ImputationOrder1800000000000 } from '../../migrations/1800000000000-ImputationOrder';
+import { PaymentConfigsDedupe1810000000000 } from '../../migrations/1810000000000-PaymentConfigsDedupe';
+import { TeachingAssignmentSchoolYear1820000000000 } from '../../migrations/1820000000000-TeachingAssignmentSchoolYear';
+import { AuditLogRetention1830000000000 } from '../../migrations/1830000000000-AuditLogRetention';
+import { CustomPaymentConfigEntity } from '../entities/customPaymentConfig';
 
 const requireNode = createRequire(import.meta.url);
 
@@ -108,6 +113,7 @@ const ALL_ENTITIES = [
   ExpenseEntity, CashRegisterEntity, CashMovementEntity, CashClosureEntity,
   BankAccountEntity, BankTransactionEntity, TeacherHourLogEntity, SalarySlipEntity,
   ReceiptCounterEntity, ProfessorPaymentCounterEntity, FeeItemEntity,
+  CustomPaymentConfigEntity,
 ];
 
 const MIGRATIONS_IN_ORDER = [
@@ -120,6 +126,10 @@ const MIGRATIONS_IN_ORDER = [
   new DriftCatchup3177000000000(),
   new ThreeLevels1780000000000(),
   new ParentTable1790000000000(),
+  new ImputationOrder1800000000000(),
+  new PaymentConfigsDedupe1810000000000(),
+  new TeachingAssignmentSchoolYear1820000000000(),
+  new AuditLogRetention1830000000000(),
 ];
 
 // ---------------------------------------------------------------------------
@@ -327,15 +337,17 @@ function createLegacyDb(dbPath: string): { payments: number; total: number } {
   }
 }
 
-/** Stubs quasi-vides : une PK par table (prouve la convergence 171→179 seule). */
+/** Stubs quasi-vides : une PK par table (prouve la convergence 171→182 seule). */
 function createStubDb(dbPath: string): void {
   const db = openDb(dbPath);
   try {
     const wanted = expectedSchema();
     for (const table of wanted.keys()) {
-      // Legacy réel : pas de T_parent avant la 179 — laisser la migration la créer
-      // (un stub avec seul `id` ferait échouer l'index UNIQUE normalizedPhone).
+      // Legacy réel : pas de T_parent avant la 179, pas de custom_payment_configs
+      // avant la 180 — laisser les migrations les créer (un stub avec seul `id`
+      // ferait échouer les contraintes NOT NULL / UNIQUE).
       if (table === 'T_parent') continue;
+      if (table === 'custom_payment_configs') continue;
       if (table === 'course_grades') {
         db.exec(`CREATE TABLE "course_grades" ("courseId" INTEGER NOT NULL, "gradeId" INTEGER NOT NULL, PRIMARY KEY ("courseId","gradeId"))`);
       } else if (table === 'teaching_grades') {
@@ -425,7 +437,7 @@ describe('schema-parity : legacy → parité totale, zéro colonne manquante', (
 });
 
 describe('schema-parity : stubs (quasi-DB-vide) → parité totale + idempotence', () => {
-  it('171→179 convergent seules, 2e run no-op', async () => {
+  it('171→182 convergent seules, 2e run no-op', async () => {
     const dbPath = path.join(tmpDir, 'stubs.db');
     createStubDb(dbPath);
 
@@ -496,6 +508,7 @@ describe('schema-parity : garde-fous post-install (synchronize, version, entité
       'UserEntity', 'StudentEntity', 'PaymentEntity', 'YearRepartitionEntity',
       'AccountingVaultEntity', 'ReceiptCounterEntity', 'ProfessorPaymentCounterEntity',
       'FeeItemEntity', 'TranchConfigEntity', 'PaymentAnnualConfigEntity',
+      'CustomPaymentConfigEntity',
     ];
     for (const n of names) {
       expect(ds, `data-source.ts doit enregistrer ${n}`).toContain(n);

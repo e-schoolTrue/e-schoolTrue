@@ -170,7 +170,12 @@ import { ref, computed, onMounted, watch } from 'vue';
 import { ElMessage } from 'element-plus';
 import { Icon } from '@iconify/vue';
 import { generateSlots, formatTimeSlotForDisplay, normSlot } from '@/composables/useScheduleSlots';
+import { useYearStore } from '@/stores/yearStore';
 import type { ITeachingAssignment } from '@/types/shared';
+
+function scopedYear(): string | undefined {
+  try { return useYearStore().currentSchoolYear || undefined; } catch { return undefined; }
+}
 
 type TeachingWithLegacy = ITeachingAssignment & { selectedClasses?: number[]; selectedCourse?: number; grades?: { id: number; name: string }[]; gradeNames?: string; gradeIds?: string | number[] };
 
@@ -376,7 +381,8 @@ const loadClasses = async () => {
 
 const loadProfessors = async () => {
   try {
-    const result = await window.ipcRenderer.invoke('professor:all');
+    const sy = scopedYear();
+    const result = await window.ipcRenderer.invoke('professor:all', sy ? { schoolYear: sy } : undefined);
     if (result.success) {
       professors.value = result.data;
     }
@@ -398,9 +404,10 @@ const loadSchedules = async () => {
     loading.value = true;
     const dateStr = selectedDate.value.toISOString().split('T')[0];
 
+    const sy = scopedYear();
     const [scheduleResult, absenceResult] = await Promise.all([
-      window.ipcRenderer.invoke('schedule:getByDate', { date: dateStr }),
-      window.ipcRenderer.invoke('absence:allProfessor')
+      window.ipcRenderer.invoke('schedule:getByDate', sy ? { date: dateStr, schoolYear: sy } : { date: dateStr }),
+      window.ipcRenderer.invoke('absence:allProfessor', sy ? { schoolYear: sy } : undefined)
     ]);
 
     // Build map of existing absences for this date: key = professorId + normalized slot

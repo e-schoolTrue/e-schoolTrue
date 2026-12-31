@@ -2,10 +2,11 @@
 import { onMounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { strictInvoke } from '@/utils/ipc'
+import { useYearStore } from '@/stores/yearStore'
 
 /**
  * Mensualités — vue branchée IPC réel, zéro mock.
- * Canal attendu : `payment:mensualites` (ou `mensualite:list`).
+ * Canal attendu : `payment:mensualites` (ou `mensualite:list`), scopé année du menu.
  * Échec => empty-state + erreur explicite, aucun chiffre en dur.
  */
 const loading = ref(false)
@@ -16,7 +17,10 @@ async function load(): Promise<void> {
   loading.value = true
   error.value = null
   try {
-    const raw = await strictInvoke<Array<Record<string, unknown>> | { items?: Array<Record<string, unknown>> }>('payment:mensualites')
+    // Scopé année du menu (`payment:mensualites` accepte { schoolYear } / string nue).
+    let schoolYear: string | undefined
+    try { schoolYear = useYearStore().currentSchoolYear || undefined } catch { schoolYear = undefined }
+    const raw = await strictInvoke<Array<Record<string, unknown>> | { items?: Array<Record<string, unknown>> }>('payment:mensualites', schoolYear ? { schoolYear } : undefined)
     rows.value = Array.isArray(raw) ? raw : Array.isArray(raw?.items) ? raw.items : []
     if (!rows.value.length) error.value = null
   } catch (err) {
@@ -44,7 +48,7 @@ onMounted(load)
     <el-card shadow="hover">
       <el-skeleton v-if="loading" :rows="5" animated />
       <el-empty v-else-if="error || !rows.length" :description="error ?? 'Aucune mensualité enregistrée (zéro mock)'" />
-      <el-table v-else :data="rows" border stripe style="width: 100%">
+      <el-table v-else :data="rows" border stripe style="width: 100%" :max-height="'60vh'">
         <el-table-column prop="mois" label="Mois" width="140" />
         <el-table-column prop="eleve" label="Élève" min-width="200" />
         <el-table-column prop="montant" label="Montant" width="160" align="right" />
@@ -55,7 +59,7 @@ onMounted(load)
 </template>
 
 <style scoped>
-.mens-page { padding: 20px 20px 48px; background: var(--app-page-bg-color, #f5f5f5); min-height: calc(100vh - 70px); box-sizing: border-box; }
+.mens-page { padding: 20px 20px 48px; background: var(--app-page-bg-color, #f5f5f5); height: calc(100vh - 70px); overflow-y: auto; box-sizing: border-box; }
 .mens-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
 .mens-head h1 { margin: 0; font-size: 22px; }
 .mens-head p { margin: 4px 0 0; color: var(--el-text-color-secondary); }

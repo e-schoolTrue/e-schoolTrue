@@ -93,6 +93,7 @@ import { ref, watchEffect } from 'vue';
 import { ElMessage } from 'element-plus';
 import CurrencyDisplay from '@/components/common/CurrencyDisplay.vue';
 import type { IPaymentData } from '@/types/payment';
+import { useYearStore } from '@/stores/yearStore';
 
 interface Props {
   student: any;
@@ -147,8 +148,12 @@ const loadPayments = async () => {
     if (!props.student?.id) return;
     
     loading.value = true;
+    // Scopé année du menu (`payment:getByStudent` accepte { studentId, schoolYear }).
+    let sy: string | undefined;
+    try { sy = useYearStore().currentSchoolYear || undefined; } catch { sy = undefined; }
+    const arg = sy ? { studentId: props.student.id, schoolYear: sy } : props.student.id;
     const result: { success: boolean; data?: { payments: IPaymentData[] | undefined; baseAmount?: number; adjustedAmount?: number; /* autres champs de StudentPaymentData */ } } 
-      = await window.ipcRenderer.invoke('payment:getByStudent', props.student.id);
+      = await window.ipcRenderer.invoke('payment:getByStudent', arg);
 
     if (!result.success || !result.data) {
       console.warn('Aucun paiement trouvé pour cet étudiant ou erreur de service');

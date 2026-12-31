@@ -45,7 +45,8 @@ onMounted(() => {
   display: flex;
   justify-content: center;
   background: var(--app-page-bg-color, #f5f5f5);
-  min-height: calc(100vh - 70px);
+  height: calc(100vh - 70px);
+  overflow-y: auto;
   box-sizing: border-box;
 }
 .setup-card {

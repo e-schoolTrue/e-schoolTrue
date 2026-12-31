@@ -316,13 +316,14 @@ describe('AbsenceService', () => {
     // absenceService.getRecentAbsences currently uses find with student relation only, but we mock to return both
     mockAbsenceRepo.find.mockResolvedValue([studentAbs, professorAbs] as any);
 
-    const result = await service.getRecentAbsences(5);
+    // STRICT année : fixtures 2026-08 → 2025-2026 (règle sept-août), scope explicite.
+    const result = await service.getRecentAbsences(5, '2025-2026');
     expect(result.success).toBe(true);
     expect(Array.isArray(result.data)).toBe(true);
     expect((result.data as any).length).toBe(2);
     expect((result.data as any)[0].type).toBe('STUDENT');
     expect((result.data as any)[1].type).toBe('PROFESSOR');
-    expect(mockAbsenceRepo.find).toHaveBeenCalledWith(expect.objectContaining({ relations: ['student'], order: { date: 'DESC' }, take: 5 }));
+    expect(mockAbsenceRepo.find).toHaveBeenCalledWith(expect.objectContaining({ relations: ['student'], order: { date: 'DESC' } }));
   });
 
   it('14. Dashboard getRecentAbsences maps studentName correctly for both types (after fix)', async () => {
@@ -334,9 +335,9 @@ describe('AbsenceService', () => {
       addOrderBy: vi.fn().mockReturnThis(),
       take: vi.fn().mockReturnThis(),
       getMany: vi.fn().mockResolvedValue([
-        { id: 1, type: 'STUDENT', student: { firstname: 'Jean', lastname: 'Dupont' }, grade: { name: '6eme' }, absenceType: 'FULL_DAY', justified: true, date: new Date('2026-08-20') },
-        { id: 2, type: 'PROFESSOR', professor: { firstname: 'Marie', lastname: 'Curie' }, grade: null, absenceType: 'FULL_DAY', justified: false, date: new Date('2026-08-19') },
-        { id: 3, type: 'STUDENT', student: null, professor: null, grade: null, absenceType: 'MORNING', justified: false, date: new Date('2026-08-18') },
+        { id: 1, type: 'STUDENT', student: { firstname: 'Jean', lastname: 'Dupont' }, grade: { name: '6eme' }, absenceType: 'FULL_DAY', justified: true, date: new Date('2026-10-05') },
+        { id: 2, type: 'PROFESSOR', professor: { firstname: 'Marie', lastname: 'Curie' }, grade: null, absenceType: 'FULL_DAY', justified: false, date: new Date('2026-10-04') },
+        { id: 3, type: 'STUDENT', student: null, professor: null, grade: null, absenceType: 'MORNING', justified: false, date: new Date('2026-10-03') },
       ]),
     };
     mockAbsenceRepo.createQueryBuilder = vi.fn().mockReturnValue(qbMock as any);

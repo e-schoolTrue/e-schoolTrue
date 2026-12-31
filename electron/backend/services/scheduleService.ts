@@ -272,10 +272,36 @@ export class ScheduleService {
     }
 
     /**
-     * Récupérer tous les emplois du temps
+     * Professeurs réaffectés sur l'année (TeachingAssignmentEntity.schoolYear strict).
+     * Sans migration schedules.schoolYear : le planning est une donnée annuelle
+     * dérivée des affectations — année vide (aucune réaffectation) → [].
      */
-    async getAllSchedules(): Promise<IScheduleServiceResponse> {
+    private async professorIdsForYear(sy: string): Promise<Set<number> | null> {
         try {
+            const ds = AppDataSource.getInstance();
+            const { schoolYearMatchValues } = await import("#electron/backend/lib/schoolYear");
+            const sys = schoolYearMatchValues(sy);
+            const rows: Array<{ professorId: number }> = await ds.getRepository(TeachingAssignmentEntity)
+                .createQueryBuilder("t")
+                .select("t.professorId", "professorId")
+                .where("t.schoolYear IN (:...sys)", { sys })
+                .andWhere("t.deleted_at IS NULL")
+                .getRawMany().catch(() => []);
+            if (!rows.length) return new Set<number>();
+            return new Set<number>(rows.map((r: any) => Number(r.professorId ?? (r as any)?.professor_id)).filter((n: number) => Number.isFinite(n)));
+        } catch {
+            return null; // fail-open : pas de filtre si teaching illisible
+        }
+    }
+
+    /**
+     * Récupérer tous les emplois du temps STRICTEMENT par année
+     * (dérivé teaching.schoolYear, sans migration). Défaut année courante.
+     */
+    async getAllSchedules(schoolYear?: string): Promise<IScheduleServiceResponse> {
+        try {
+            const mod: any = await import("../lib/yearGuard");
+            const sy: string = await mod.resolveTargetSchoolYear(schoolYear);
             const schedules = await this.scheduleRepository.find({
                 relations: [
                     'professor',
@@ -289,8 +315,10 @@ export class ScheduleService {
                     timeSlot: 'ASC'
                 }
             });
+            const allowed = await this.professorIdsForYear(sy);
+            const scoped = allowed ? schedules.filter((s) => allowed.has(Number((s as ScheduleEntity)?.professorId))) : schedules;
 
-            const mappedSchedules: IScheduleData[] = schedules.map(schedule => this.mapEntityToData(schedule));
+            const mappedSchedules: IScheduleData[] = scoped.map(schedule => this.mapEntityToData(schedule));
 
             return {
                 success: true,
@@ -310,10 +338,12 @@ export class ScheduleService {
     }
 
     /**
-     * Récupérer l'emploi du temps par classe
+     * Récupérer l'emploi du temps par classe STRICTEMENT par année (dérivé teaching).
      */
-    async getScheduleByClass(classId: number): Promise<IScheduleServiceResponse> {
+    async getScheduleByClass(classId: number, schoolYear?: string): Promise<IScheduleServiceResponse> {
         try {
+            const mod: any = await import("../lib/yearGuard");
+            const sy: string = await mod.resolveTargetSchoolYear(schoolYear);
             const schedules = await this.scheduleRepository.find({
                 where: { classId },
                 relations: [
@@ -328,8 +358,10 @@ export class ScheduleService {
                     timeSlot: 'ASC'
                 }
             });
+            const allowed = await this.professorIdsForYear(sy);
+            const scoped = allowed ? schedules.filter((s) => allowed.has(Number((s as ScheduleEntity)?.professorId))) : schedules;
 
-            const mappedSchedules: IScheduleData[] = schedules.map(schedule => this.mapEntityToData(schedule));
+            const mappedSchedules: IScheduleData[] = scoped.map(schedule => this.mapEntityToData(schedule));
 
             return {
                 success: true,
@@ -349,10 +381,17 @@ export class ScheduleService {
     }
 
     /**
-     * Récupérer l'emploi du temps par professeur
+     * Récupérer l'emploi du temps par professeur STRICTEMENT par année (dérivé teaching).
+     * Prof hors année → [].
      */
-    async getScheduleByProfessor(professorId: number): Promise<IScheduleServiceResponse> {
+    async getScheduleByProfessor(professorId: number, schoolYear?: string): Promise<IScheduleServiceResponse> {
         try {
+            const mod: any = await import("../lib/yearGuard");
+            const sy: string = await mod.resolveTargetSchoolYear(schoolYear);
+            const allowed = await this.professorIdsForYear(sy);
+            if (allowed && !allowed.has(Number(professorId))) {
+                return { success: true, message: `Aucun créneau (prof hors année ${sy})`, data: [], error: null };
+            }
             const schedules = await this.scheduleRepository.find({
                 where: { professorId },
                 relations: [
@@ -532,7 +571,9 @@ export class ScheduleService {
  * Récupérer l'emploi du temps pour une date donnée
  */
 
-async getScheduleByDate(date: string): Promise<IScheduleServiceResponse> {
+// STRICT par année : la date demandée fixe l'année (canon sept-août) sauf
+// schoolYear explicite (doit matcher la date, sinon []). Dérivé teaching ensuite.
+async getScheduleByDate(date: string, schoolYear?: string): Promise<IScheduleServiceResponse> {
     try {
         // --- LOG 1 : VÉRIFIER LA DONNÉE D'ENTRÉE ---
         logger.debug(`[BACKEND - getScheduleByDate] Appel reçu avec la date : "${date}"`);
@@ -540,6 +581,19 @@ async getScheduleByDate(date: string): Promise<IScheduleServiceResponse> {
         // Utiliser la version corrigée pour éviter les problèmes de fuseau horaire
         const [year, month, day] = date.split('-').map(Number);
         const safeDate = new Date(year, month - 1, day);
+        // Année de la date (canon) ; explicite prioritaire mais incohérence → vide strict.
+        const y = safeDate.getFullYear(); const mo = safeDate.getMonth();
+        const dateSY = mo >= 8 ? `${y}-${y + 1}` : `${y - 1}-${y}`;
+        let sy = dateSY;
+        if (schoolYear != null && String(schoolYear).trim() !== "") {
+            try {
+                const mod: any = await import("../lib/yearGuard");
+                sy = await mod.resolveTargetSchoolYear(schoolYear);
+            } catch { sy = String(schoolYear).trim(); }
+            if (sy !== dateSY) {
+                return { success: true, message: `Aucun créneau (date ${date} hors année ${sy})`, data: [], error: null };
+            }
+        }
 
         const dayNames = ['dimanche', 'lundi', 'mardi', 'mercredi', 'jeudi', 'vendredi', 'samedi'];
         const dayIndex = safeDate.getDay();
@@ -561,8 +615,11 @@ async getScheduleByDate(date: string): Promise<IScheduleServiceResponse> {
         logger.debug(`[BACKEND - getScheduleByDate] Requête SQL équivalente : SELECT * FROM schedule WHERE day = '${dayName}'`);
         logger.debug(`[BACKEND - getScheduleByDate] Nombre de résultats trouvés dans la BDD : ${schedules.length}`);
 
+        const allowedByDate = await this.professorIdsForYear(sy);
+        const scopedByDate = allowedByDate ? schedules.filter((s) => allowedByDate.has(Number((s as ScheduleEntity)?.professorId))) : schedules;
+
         // Le reste de la fonction...
-        const mappedSchedules = schedules.map(schedule => this.mapEntityToData(schedule));
+        const mappedSchedules = scopedByDate.map(schedule => this.mapEntityToData(schedule));
         return {
             success: true,
             message: "Emplois du temps récupérés avec succès",

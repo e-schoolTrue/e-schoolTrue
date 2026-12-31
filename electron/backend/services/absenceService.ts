@@ -32,9 +32,25 @@ interface FileUpload {
     type: string;
 }
 
+/** Année canonique sept-août d'une date d'absence (dérivé sans migration). */
+function absenceSchoolYearOf(d: unknown): string | null {
+    if (d == null || d === "") return null;
+    const ref = d instanceof Date ? d : new Date(String(d));
+    if (Number.isNaN(ref.getTime())) return null;
+    const y = ref.getFullYear();
+    const mo = ref.getMonth();
+    return mo >= 8 ? `${y}-${y + 1}` : `${y - 1}-${y}`;
+}
+
 export class AbsenceService {
     private absenceRepository: Repository<AbsenceEntity>;
     private fileService: FileService;
+
+    /** Résout l'année cible STRICT (défaut année courante + warn, invalide → throw VALIDATION). */
+    private async targetSY(explicit?: unknown, context = "absence"): Promise<string> {
+        const { resolveStrictSchoolYear } = await import("../lib/yearGuard");
+        return resolveStrictSchoolYear(explicit, context);
+    }
 
     private mapToIAbsenceData(entity: AbsenceEntity): IAbsenceData {
         return {
@@ -152,13 +168,20 @@ export class AbsenceService {
         }
     }
 
-    async getAbsencesByStudent(studentId: number): Promise<AbsenceEntity[]> {
-        return await this.absenceRepository.find({
+    // STRICT par année (dérivé date→canon, sans migration). schoolYear absent → courante.
+    // Lignes legacy sans date conservées (cohérence matchesSchoolYearValue null→true).
+    async getAbsencesByStudent(studentId: number, schoolYear?: string): Promise<AbsenceEntity[]> {
+        const rows = await this.absenceRepository.find({
             where: { student: { id: studentId } },
             relations: ['student'],
             order: {
                 date: 'DESC' as const // Explicitly type the order
             }
+        });
+        const sy = await this.targetSY(schoolYear, "absence");
+        return rows.filter((a) => {
+            const canon = absenceSchoolYearOf((a as AbsenceEntity)?.date);
+            return canon == null || canon === sy;
         });
     }
 
@@ -188,8 +211,9 @@ export class AbsenceService {
         await this.absenceRepository.remove(absence);
     }
 
-    async getAbsencesByDateRange(startDate: Date, endDate: Date): Promise<AbsenceEntity[]> {
-        return await this.absenceRepository.find({
+    // STRICT par année + plage (dérivé date→canon). schoolYear absent → courante.
+    async getAbsencesByDateRange(startDate: Date, endDate: Date, schoolYear?: string): Promise<AbsenceEntity[]> {
+        const rows = await this.absenceRepository.find({
             where: {
                 date: Between(startDate, endDate)
             },
@@ -197,6 +221,11 @@ export class AbsenceService {
             order: {
                 date: 'DESC' as const // Explicitly type the order
             }
+        });
+        const sy = await this.targetSY(schoolYear, "absence");
+        return rows.filter((a) => {
+            const canon = absenceSchoolYearOf((a as AbsenceEntity)?.date);
+            return canon == null || canon === sy;
         });
     }
 
@@ -216,14 +245,19 @@ export class AbsenceService {
      * @param studentId - L'identifiant de l'élève
      * @returns Le nombre total d'absences
      */
-    async getTotalAbsencesByStudent(studentId: number): Promise<number> {
-        const count = await this.absenceRepository.count({
-            where: { 
+    // STRICT par année (dérivé date→canon). schoolYear absent → courante.
+    async getTotalAbsencesByStudent(studentId: number, schoolYear?: string): Promise<number> {
+        const sy = await this.targetSY(schoolYear, "absence");
+        const rows = await this.absenceRepository.find({
+            where: {
                 student: { id: studentId },
                 type: 'STUDENT'
             }
         });
-        return count;
+        return rows.filter((a) => {
+            const canon = absenceSchoolYearOf((a as AbsenceEntity)?.date);
+            return canon == null || canon === sy;
+        }).length;
     }
 
     /**
@@ -259,7 +293,8 @@ export class AbsenceService {
      * @param gradeId - L'identifiant de la classe (optionnel)
      * @returns Un tableau contenant les totaux d'absences par élève (en heures)
      */
-    async getTotalAbsencesGroupedByStudent(gradeId?: number): Promise<{ studentId: number; studentName: string; totalAbsences: number; totalHours: number; justified: number; unjustified: number }[]> {
+    // STRICT par année (dérivé date→canon). schoolYear absent → courante. Année vide → [].
+    async getTotalAbsencesGroupedByStudent(gradeId?: number, schoolYear?: string): Promise<{ studentId: number; studentName: string; totalAbsences: number; totalHours: number; justified: number; unjustified: number }[]> {
         try {
             const queryBuilder = this.absenceRepository.createQueryBuilder('absence')
                 .leftJoinAndSelect('absence.student', 'student')
@@ -269,7 +304,12 @@ export class AbsenceService {
                 queryBuilder.andWhere('absence.gradeId = :gradeId', { gradeId });
             }
 
-            const absences = await queryBuilder.getMany();
+            const all = await queryBuilder.getMany();
+            const sy = await this.targetSY(schoolYear, "absence");
+            const absences = all.filter((a) => {
+                const canon = absenceSchoolYearOf((a as AbsenceEntity)?.date);
+                return canon == null || canon === sy;
+            });
 
             // Grouper les absences par élève
             const groupedData = absences.reduce((acc, absence) => {
@@ -310,32 +350,47 @@ export class AbsenceService {
         }
     }
 
-    async getRecentAbsences(limit: number = 5): Promise<IAbsenceServiceResponse> {
+    // STRICT par année (dérivé date→canon). schoolYear absent → courante.
+    async getRecentAbsences(limit: number = 5, schoolYear?: string): Promise<IAbsenceServiceResponse> {
         try {
+            const sy = await this.targetSY(schoolYear, "absence");
             const absences = await this.absenceRepository.find({
                 relations: ['student'],
                 order: { date: 'DESC' },
-                take: limit
+                take: Math.max(limit * 3, limit + 10)
             });
+            const scoped = absences
+                .filter((a) => {
+                    const canon = absenceSchoolYearOf((a as AbsenceEntity)?.date);
+                    return canon == null || canon === sy;
+                })
+                .slice(0, limit);
 
             return {
                 success: true,
-                data: absences.map(absence => this.mapToIAbsenceData(absence)),
+                data: scoped.map(absence => this.mapToIAbsenceData(absence)),
                 message: "Absences récentes récupérées avec succès",
                 error: null
             };
         } catch (error) {
+            const msg = error instanceof Error ? error.message : "Unknown error";
+            if (msg.startsWith("VALIDATION")) {
+                return { success: false, data: null, message: msg, error: "VALIDATION" };
+            }
             return {
                 success: false,
                 data: null,
                 message: "Erreur lors de la récupération des absences récentes",
-                error: error instanceof Error ? error.message : "Unknown error"
+                error: msg
             };
         }
     }
 
-    async getAllAbsences(type: 'STUDENT' | 'PROFESSOR' = 'STUDENT'): Promise<IAbsenceServiceResponse> {
+    // STRICT par année (dérivé date→canon, sans migration). schoolYear absent → courante.
+    // Lignes sans date conservées (legacy, cohérence month IS NULL profs).
+    async getAllAbsences(type: 'STUDENT' | 'PROFESSOR' = 'STUDENT', schoolYear?: string): Promise<IAbsenceServiceResponse> {
         try {
+            const sy = await this.targetSY(schoolYear, "absence");
             const absences = await this.absenceRepository.createQueryBuilder('absence')
                 .leftJoinAndSelect('absence.student', 'student')
                 .leftJoinAndSelect('absence.grade', 'grade')
@@ -351,7 +406,11 @@ export class AbsenceService {
                 .addOrderBy('absence.created_at', 'DESC')
                 .getMany();
 
-            logger.debug(`Absences de type ${type} récupérées: ${absences.length}`);
+            const scoped = absences.filter((a) => {
+                const canon = absenceSchoolYearOf((a as AbsenceEntity)?.date);
+                return canon == null || canon === sy;
+            });
+            logger.debug(`Absences de type ${type} récupérées: ${scoped.length} (année ${sy}, brut ${absences.length})`);
             if (type === 'PROFESSOR' && absences.length > 0) {
                 const sample = absences[0];
                 logger.debug('Exemple d\'absence professeur:', {
@@ -370,17 +429,21 @@ export class AbsenceService {
 
             return {
                 success: true,
-                data: absences.map(absence => this.mapToIAbsenceData(absence)),
-                message: `Absences de type ${type} récupérées avec succès (${absences.length} trouvées)`,
+                data: scoped.map(absence => this.mapToIAbsenceData(absence)),
+                message: `Absences de type ${type} récupérées avec succès (${scoped.length} trouvées, année ${sy})`,
                 error: null
             };
         } catch (error) {
             logger.error(`Erreur lors de la récupération des absences de type ${type}:`, error);
+            const msg = error instanceof Error ? error.message : "Unknown error";
+            if (msg.startsWith("VALIDATION")) {
+                return { success: false, data: null, message: msg, error: "VALIDATION" };
+            }
             return {
                 success: false,
                 data: null,
                 message: "Erreur lors de la récupération des absences",
-                error: error instanceof Error ? error.message : "Unknown error"
+                error: msg
             };
         }
     }

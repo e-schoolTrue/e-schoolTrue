@@ -33,5 +33,9 @@ release
 *.license-key
 .license-keys/
 
+# Build info TypeScript (généré, ne pas versionner)
+tsconfig.node.tsbuildinfo
+*.tsbuildinfo
+
 
 

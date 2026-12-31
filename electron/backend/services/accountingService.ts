@@ -1,5 +1,6 @@
 import { AppDataSource } from "../../data-source";
 import { PaymentEntity } from "../entities/payment";
+import { ScholarshipEntity } from "../entities/scholarship";
 import { ProfessorPaymentEntity } from "../entities/professorPayment";
 import { PaymentConfigEntity } from "../entities/paymentConfig";
 import { PaymentAnnualConfigEntity } from "../entities/paymentConfig";
@@ -9,7 +10,7 @@ import { SchoolEntity } from "../entities/school";
 import {
   ExpenseEntity, CashRegisterEntity, CashMovementEntity, CashClosureEntity,
   BankAccountEntity, BankTransactionEntity, TeacherHourLogEntity, SalarySlipEntity,
-  ReceiptCounterEntity, ProfessorPaymentCounterEntity,
+  ReceiptCounterEntity, ProfessorPaymentCounterEntity, FeeItemEntity,
 } from "../entities/accounting";
 import { currencyForCountry, roundMoney, amountInWords, CurrencyCode } from "../utils/countryCurrency";
 
@@ -21,6 +22,10 @@ const empty = (message: string): Envelope<null> => ({ success: true, data: null,
 function toNum(v: unknown): number { const n = Number(v); return Number.isFinite(n) ? n : 0; }
 function isoDay(d: Date): string { return d.toISOString().slice(0, 10); }
 function monthKey(d = new Date()): string { return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`; }
+/** UUID clé d'idempotence par cycle (must-fix vétéran) — partagé payment/accounting. */
+function isUuidKey(v: unknown): v is string {
+  return typeof v === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v.trim());
+}
 
 async function schoolCurrency(): Promise<CurrencyCode> {
   try {
@@ -67,11 +72,29 @@ export class AccountingService {
     return resolveTargetSchoolYear(explicit);
   }
 
+  /**
+   * Résolution STRICTE année pour lectures comptables :
+   * absent → courante + warn (compat), invalide → throw VALIDATION.
+   * Appelants enveloppe : catcher et retourner fail(..., "VALIDATION").
+   */
+  private async strictSY(explicit?: unknown, context = "comptabilite"): Promise<string> {
+    const { resolveStrictSchoolYear } = await import("../lib/yearGuard");
+    const raw = typeof explicit === "string" ? explicit : (explicit as any)?.schoolYear ?? (explicit as any)?.school_year;
+    // Objet filtres sans clé année (ex. { month, status }) → absent (défaut + warn).
+    const hasYearKey = typeof explicit === "string"
+      || (explicit != null && typeof explicit === "object" && ("schoolYear" in (explicit as any) || "school_year" in (explicit as any)));
+    return resolveStrictSchoolYear(hasYearKey ? raw : undefined, context);
+  }
+
   /** B3: dashboard scopé par schoolYear canonique (défaut année courante). */
   async dashboard(schoolYear?: string | { schoolYear?: string }): Promise<Envelope<any>> {
+    let sy: string;
     try {
-      const explicit = typeof schoolYear === "string" ? schoolYear : (schoolYear as any)?.schoolYear;
-      const sy = await this.currentSY(explicit);
+      sy = await this.strictSY(schoolYear, "comptabilite:dashboard");
+    } catch (e) {
+      return fail(e instanceof Error ? e.message : "Année scolaire invalide", "VALIDATION");
+    }
+    try {
       // Rétro-compat legacy civile ('2026' vs '2026-2027').
       const { schoolYearMatchValues: matchVals, matchesSchoolYearValue: matchesSY } = await import("../lib/schoolYear");
       const sys = matchVals(sy);
@@ -146,9 +169,13 @@ export class AccountingService {
 
   /** B3: répartition scopée par schoolYear canonique (défaut année courante). */
   async repartition(schoolYear?: string | { schoolYear?: string }): Promise<Envelope<any>> {
+    let sy: string;
     try {
-      const explicit = typeof schoolYear === "string" ? schoolYear : (schoolYear as any)?.schoolYear;
-      const sy = await this.currentSY(explicit);
+      sy = await this.strictSY(schoolYear, "comptabilite:repartition");
+    } catch (e) {
+      return fail(e instanceof Error ? e.message : "Année scolaire invalide", "VALIDATION");
+    }
+    try {
       const { schoolYearMatchValues: matchValsRep } = await import("../lib/schoolYear");
       const sys = matchValsRep(sy);
       const ds = AppDataSource.getInstance();
@@ -212,7 +239,7 @@ export class AccountingService {
     return `${juneYear}-06-30`;
   }
 
-  /** B3: base impayés scopée par schoolYear canonique (défaut année courante). */
+  /** B3: base impayés scopée par schoolYear canonique (défaut année courante), bourse alignée. */
   private async computeArrearsBase(schoolYear?: string): Promise<any[]> {
     const sy = await this.currentSY(schoolYear);
     const { matchesSchoolYearValue: matchesArrearsSY } = await import("../lib/schoolYear");
@@ -220,6 +247,7 @@ export class AccountingService {
     const studRepo = ds.getRepository(StudentEntity);
     const payRepo = ds.getRepository(PaymentEntity);
     const cfgRepo = ds.getRepository(PaymentConfigEntity);
+    const schRepo = ds.getRepository(ScholarshipEntity);
     const students: any[] = await studRepo.find({ relations: ["grade"] as any }).catch(() => []);
     const out: any[] = [];
     for (const s of students) {
@@ -235,10 +263,25 @@ export class AccountingService {
       }
       const inscriptionDue = s?.isNew === false ? toNum(cfg?.reInscriptionFee) : toNum(cfg?.inscriptionFee);
       const tuitionDue = toNum(cfg?.annualAmount);
-      const totalDu = inscriptionDue + tuitionDue;
+      // Aligné bourse : active année canonique stricte ; repli toute année active
+      // UNIQUEMENT avec warn tracé (must-fix vétéran — anti fuite inter-années silencieuse).
+      let schPct = 0;
+      try {
+        const schCanon: any = await schRepo.findOne({ where: { studentId: s.id, isActive: true, schoolYear: sy } as any }).catch(() => null);
+        if (schCanon) {
+          schPct = toNum(schCanon?.percentage);
+        } else {
+          const schAny: any = await schRepo.findOne({ where: { studentId: s.id, isActive: true } as any }).catch(() => null);
+          if (schAny) console.warn(`[arrears] bourse fallback inter-années (studentId=${s.id}) année ${(schAny as any)?.schoolYear ?? "?"} → année ${sy}. Scoper les bourses par schoolYear=${sy}.`);
+          schPct = toNum(schAny?.percentage);
+        }
+      } catch { schPct = 0; }
+      const scholarshipAmount = tuitionDue * (schPct / 100);
+      const adjustedTuition = tuitionDue - scholarshipAmount;
+      const totalDu = inscriptionDue + adjustedTuition;
       if (totalDu <= 0) continue;
       const allPays: any[] = await payRepo.find({ where: { student: { id: s.id } } as any }).catch(() => []);
-      const pays = allPays.filter((p: any) => matchesArrearsSY((p as any)?.schoolYear, sy));
+      const pays = allPays.filter((p: any) => !(p as any)?.deleted_at && matchesArrearsSY((p as any)?.schoolYear, sy));
       const totalPaye = pays.reduce((sum, p) => sum + toNum(p.amount), 0);
       const reste = Math.max(0, roundMoney(totalDu - totalPaye, "GNF"));
       if (reste <= 0) continue;
@@ -254,6 +297,7 @@ export class AccountingService {
         personalPhone: String(s?.personalPhone ?? "").trim(),
         echeance,
         totalDu, totalPaye, reste, joursRetard, statut: totalPaye > 0 ? "partiel" : "impaye",
+        scholarshipPercentage: schPct, scholarshipAmount, adjustedTuition,
       });
     }
     return out;
@@ -292,9 +336,61 @@ export class AccountingService {
       if (!p) p = await payRepo.findOne({ where: { receiptNumber: String(idOrNumber) } as any, relations: ["student", "student.grade"] as any });
       if (!p) return fail("Reçu introuvable", "RECEIPT_NOT_FOUND");
       const montant = toNum(p.amount);
-      // Ordre figé au paiement : tag [Imputation:ORDER] dans comment (sans migration).
+      // Ordre figé au paiement : colonne imputation_order (migration 180),
+      // repli tag legacy [Imputation:ORDER] dans comment (1 version).
+      // `||` (pas `??`) : une colonne vide "" retombe sur le tag, sinon le
+      // reçu figerait FIRST_FIRST au lieu du live par classe.
       const frozenMatch = /\[Imputation:(FIRST_FIRST|LAST_FIRST|LAST2_THEN_FIRST|LAST3_THEN_FIRST)\]/.exec(String(p.comment ?? ""));
-      const imputationOrder = frozenMatch ? frozenMatch[1] : undefined;
+      const imputationOrder = (p as any).imputationOrder || (frozenMatch ? frozenMatch[1] : undefined);
+      // Option A : historique NULL suit le live → le front a toujours besoin de
+      // gradeId + schoolYear (+ studentId) pour resolveLiveImputationOrder(gradeId, schoolYear).
+      // Extraction tolérante string/number (grade?.id prioritaire, replis gradeId/grade_id).
+      const rawGradeId = (p as any)?.student?.grade?.id
+        ?? (p as any)?.student?.gradeId
+        ?? (p as any)?.student?.grade_id
+        ?? (p as any)?.gradeId
+        ?? (p as any)?.grade_id;
+      const gradeId = rawGradeId != null && String(rawGradeId).trim() !== '' && Number.isFinite(Number(rawGradeId)) && Number(rawGradeId) > 0
+        ? Number(rawGradeId)
+        : undefined;
+      const paySchoolYear = String((p as any)?.schoolYear ?? (p as any)?.student?.schoolYear ?? '').trim();
+      const receiptStudentId = (p as any)?.studentId != null && Number.isFinite(Number((p as any).studentId))
+        ? Number((p as any).studentId)
+        : ((p as any)?.student?.id != null && Number.isFinite(Number((p as any).student.id)) ? Number((p as any).student.id) : undefined);
+      // Tranches du niveau + éléments de frais, ordonnés par position puis id
+      // (colonnes position, migration 180 ; défaut 0 = ordre d'insertion).
+      let tranches: Array<{ id: number; name: string; amount: number; position: number }> = [];
+      let feeItems: Array<{ id: number; name: string; amount: number; position: number; category?: string }> = [];
+      try {
+        if (gradeId != null) {
+          const paySY = String((p as any)?.schoolYear ?? "");
+          const annualRepo = ds.getRepository(PaymentAnnualConfigEntity);
+          const annuals: any[] = await annualRepo.find({ relations: ["grade", "tranches", "tranches.entries"] as any }).catch(() => []);
+          const mine = (annuals ?? []).filter((a: any) => Number(a?.grade?.id) === gradeId);
+          const scoped = mine.filter((a: any) => String(a?.schoolYear ?? "") !== "" && String(a?.schoolYear ?? "") === paySY);
+          const picked = scoped.length ? scoped : mine;
+          const all: any[] = picked.flatMap((a: any) => Array.isArray(a?.tranches) ? a.tranches : []);
+          all.sort((x: any, y: any) => (Number(x?.position ?? 0) - Number(y?.position ?? 0)) || (Number(x?.id ?? 0) - Number(y?.id ?? 0)));
+          tranches = all.map((t: any) => ({
+            id: Number(t?.id),
+            name: String(t?.tranchName ?? ""),
+            amount: toNum(t?.amount),
+            position: Number(t?.position ?? 0),
+          }));
+          const feeRepo = ds.getRepository(FeeItemEntity);
+          const fees: any[] = await feeRepo.find({ where: { gradeId } as any, order: { position: "ASC", id: "ASC" } as any }).catch(() => []);
+          const feeScoped = (fees ?? []).filter((f: any) => String(f?.schoolYear ?? "") !== "" && String(f?.schoolYear ?? "") === paySY);
+          const feePicked = feeScoped.length ? feeScoped : (fees ?? []);
+          feePicked.sort((x: any, y: any) => (Number(x?.position ?? 0) - Number(y?.position ?? 0)) || (Number(x?.id ?? 0) - Number(y?.id ?? 0)));
+          feeItems = feePicked.map((f: any) => ({
+            id: Number(f?.id),
+            name: String(f?.name ?? ""),
+            amount: toNum(f?.amount),
+            position: Number(f?.position ?? 0),
+            ...(f?.category != null ? { category: String(f.category) } : {}),
+          }));
+        }
+      } catch { /* enrichissement best-effort : le reçu reste servi */ }
       // Heading du niveau de l'élève (grade.level, repli grade.type legacy).
       let niveau: string | null = null;
       let level: string | null = null;
@@ -311,6 +407,11 @@ export class AccountingService {
         montant, mode: p.paymentMethod ?? "cash", motif: p.paymentType ?? "scolarité",
         currency: p.currency ?? currency, montantLettres: amountInWords(montant, (p.currency ?? currency) as any),
         ...(imputationOrder ? { imputationOrder, paymentImputationOrder: imputationOrder } : {}),
+        // Toujours fourni quand connu : le front résout le live (NULL → live par classe+année).
+        ...(gradeId != null ? { gradeId } : {}),
+        ...(paySchoolYear ? { schoolYear: paySchoolYear } : {}),
+        ...(receiptStudentId != null ? { studentId: receiptStudentId } : {}),
+        tranches, feeItems,
       }, "Reçu chargé");
     } catch (e) {
       return fail("Erreur reçu", e instanceof Error ? e.message : String(e));
@@ -328,18 +429,27 @@ export class AccountingService {
   }
 
   async expenseList(params: any = {}): Promise<Envelope<any>> {
+    let sy: string;
+    try {
+      sy = await this.strictSY((params as any)?.schoolYear ?? (params as any)?.school_year, "expense:list");
+    } catch (e) {
+      return fail(e instanceof Error ? e.message : "Année scolaire invalide", "VALIDATION");
+    }
     try {
       const ds = AppDataSource.getInstance();
       const repo = ds.getRepository(ExpenseEntity);
       const { status = "", page = 1, pageSize = 50 } = params ?? {};
-      const qb = repo.createQueryBuilder("e").where("e.deleted_at IS NULL").orderBy("e.created_at", "DESC");
+      const { schoolYearMatchValues } = await import("../lib/schoolYear");
+      const sys = schoolYearMatchValues(sy);
+      // STRICT : seules les dépenses de l'année (année vide → 0).
+      const qb = repo.createQueryBuilder("e").where("e.deleted_at IS NULL").andWhere("e.schoolYear IN (:...sys)", { sys }).orderBy("e.created_at", "DESC");
       if (status) qb.andWhere("e.status = :s", { s: status });
       const p = Math.max(1, Number(page) || 1); const ps = Math.min(200, Math.max(1, Number(pageSize) || 50));
       qb.skip((p - 1) * ps).take(ps);
       const [items, total] = await qb.getManyAndCount();
       const rows = items.map((e: any) => ({ id: e.id, date: e.expenseDate ? isoDay(new Date(e.expenseDate)) : isoDay(new Date(e.created_at)), categorie: e.category ?? "", libelle: e.label, montant: toNum(e.amount), mode: e.paymentMethod, justificatif: e.receiptNumber ?? "", acteur: "", status: e.status, currency: e.currency }));
-      if (!total) return ok({ items: [], total: 0, page: p, pageSize: ps, empty: true }, "Aucune dépense enregistrée");
-      return ok({ items: rows, total, page: p, pageSize: ps }, `${total} dépense(s)`);
+      if (!total) return ok({ items: [], total: 0, page: p, pageSize: ps, schoolYear: sy, empty: true }, "Aucune dépense enregistrée");
+      return ok({ items: rows, total, page: p, pageSize: ps, schoolYear: sy }, `${total} dépense(s)`);
     } catch (e) {
       return fail("Erreur liste dépenses", e instanceof Error ? e.message : String(e));
     }
@@ -414,12 +524,27 @@ export class AccountingService {
 
   private registerName(payload: any): string { return payload?.name ?? payload?.registre ?? "caisse principale"; }
 
-  async cashDay(dateISO?: string): Promise<Envelope<any>> {
+  async cashDay(dateISO?: string | { date?: string; schoolYear?: string }): Promise<Envelope<any>> {
+    let sy: string;
+    try {
+      const rawSY = typeof dateISO === "object" ? (dateISO as any)?.schoolYear ?? (dateISO as any)?.school_year : undefined;
+      sy = await this.strictSY(rawSY, "cash:day");
+    } catch (e) {
+      return fail(e instanceof Error ? e.message : "Année scolaire invalide", "VALIDATION");
+    }
     try {
       const ds = AppDataSource.getInstance();
       const regRepo = ds.getRepository(CashRegisterEntity);
       const movRepo = ds.getRepository(CashMovementEntity);
-      const day = dateISO ?? isoDay(new Date());
+      const day = (typeof dateISO === "object" ? (dateISO as any)?.date : dateISO) ?? isoDay(new Date());
+      // STRICT : date hors année → vide (jamais de fuite inter-années).
+      try {
+        const { canonicalForDate } = await import("../lib/schoolYear");
+        const d = new Date(`${day}T12:00:00`);
+        if (!Number.isNaN(d.getTime()) && canonicalForDate(d) !== sy) {
+          return ok({ date: day, schoolYear: sy, ouvert: false, fondOuverture: 0, totalEntrees: 0, totalSorties: 0, soldeTheorique: 0, cloture: false, empty: true }, `Aucune caisse (date ${day} hors année ${sy})`);
+        }
+      } catch { /* best-effort */ }
       const reg: any = await regRepo.findOne({ where: { registerDate: new Date(day) } as any, order: { id: "DESC" } as any }).catch(async () => {
         return await regRepo.createQueryBuilder("r").where("date(r.registerDate) = date(:d)", { d: day }).orderBy("r.id", "DESC").getOne();
       });
@@ -429,16 +554,30 @@ export class AccountingService {
       const totalSorties = movs.filter((m) => m.direction === "OUT").reduce((s, m) => s + toNum(m.amount), 0);
       const soldeTheorique = roundMoney(toNum(reg.openingBalance) + totalEntrees - totalSorties, reg.currency ?? "GNF");
       const closure: any = await ds.getRepository(CashClosureEntity).findOne({ where: { registerId: reg.id } as any, order: { id: "DESC" } as any }).catch(() => null);
-      return ok({ date: day, ouvert: reg.status === "open", fondOuverture: toNum(reg.openingBalance), totalEntrees, totalSorties, soldeTheorique, soldeReel: closure ? toNum(closure.countedAmount) : undefined, ecart: closure ? toNum(closure.gap) : undefined, cloture: reg.status === "closed", currency: reg.currency }, "Journée de caisse");
+      return ok({ date: day, schoolYear: sy, ouvert: reg.status === "open", fondOuverture: toNum(reg.openingBalance), totalEntrees, totalSorties, soldeTheorique, soldeReel: closure ? toNum(closure.countedAmount) : undefined, ecart: closure ? toNum(closure.gap) : undefined, cloture: reg.status === "closed", currency: reg.currency }, "Journée de caisse");
     } catch (e) {
       return fail("Erreur journée caisse", e instanceof Error ? e.message : String(e));
     }
   }
 
-  async cashMovements(dateISO?: string): Promise<Envelope<any>> {
+  async cashMovements(dateISO?: string | { date?: string; schoolYear?: string }): Promise<Envelope<any>> {
+    let sy: string;
+    try {
+      const rawSY = typeof dateISO === "object" ? (dateISO as any)?.schoolYear ?? (dateISO as any)?.school_year : undefined;
+      sy = await this.strictSY(rawSY, "cash:movements");
+    } catch (e) {
+      return fail(e instanceof Error ? e.message : "Année scolaire invalide", "VALIDATION");
+    }
     try {
       const ds = AppDataSource.getInstance();
-      const day = dateISO ?? isoDay(new Date());
+      const day = (typeof dateISO === "object" ? (dateISO as any)?.date : dateISO) ?? isoDay(new Date());
+      try {
+        const { canonicalForDate } = await import("../lib/schoolYear");
+        const d = new Date(`${day}T12:00:00`);
+        if (!Number.isNaN(d.getTime()) && canonicalForDate(d) !== sy) {
+          return ok({ items: [], schoolYear: sy, empty: true }, `Aucun mouvement (date ${day} hors année ${sy})`);
+        }
+      } catch { /* best-effort */ }
       const reg: any = await ds.getRepository(CashRegisterEntity).createQueryBuilder("r").where("date(r.registerDate) = date(:d)", { d: day }).orderBy("r.id", "DESC").getOne();
       if (!reg) return ok({ items: [], empty: true }, "Aucun mouvement : caisse non ouverte");
       const movs: any[] = await ds.getRepository(CashMovementEntity).find({ where: { registerId: reg.id } as any, order: { created_at: "DESC" } as any });
@@ -450,6 +589,12 @@ export class AccountingService {
   }
 
   async cashOpen(payload: any): Promise<Envelope<any>> {
+    let sy: string;
+    try {
+      sy = await this.strictSY((payload as any)?.schoolYear ?? (payload as any)?.school_year, "cash:open");
+    } catch (e) {
+      return fail(e instanceof Error ? e.message : "Année scolaire invalide", "VALIDATION");
+    }
     try {
       const fond = toNum(payload?.fond ?? payload?.openingBalance);
       if (!(fond >= 0)) return fail("Fond d'ouverture invalide", "VALIDATION");
@@ -475,6 +620,12 @@ export class AccountingService {
   }
 
   async cashClose(payload: any): Promise<Envelope<any>> {
+    let syClose: string;
+    try {
+      syClose = await this.strictSY((payload as any)?.schoolYear ?? (payload as any)?.school_year, "cash:close");
+    } catch (e) {
+      return fail(e instanceof Error ? e.message : "Année scolaire invalide", "VALIDATION");
+    }
     try {
       const soldeReel = toNum(payload?.soldeReel ?? payload?.countedAmount);
       if (!(soldeReel >= 0)) return fail("Solde réel invalide", "VALIDATION");
@@ -506,6 +657,12 @@ export class AccountingService {
   }
 
   async cashAppend(payload: any): Promise<Envelope<any>> {
+    let syMov: string;
+    try {
+      syMov = await this.strictSY((payload as any)?.schoolYear ?? (payload as any)?.school_year, "cash:append");
+    } catch (e) {
+      return fail(e instanceof Error ? e.message : "Année scolaire invalide", "VALIDATION");
+    }
     try {
       const amount = toNum(payload?.montant ?? payload?.amount);
       const sens = payload?.sens === "entree" ? "IN" : payload?.sens === "sortie" ? "OUT" : payload?.direction;
@@ -529,7 +686,6 @@ export class AccountingService {
         }
         if (reg.status === "closed") return fail("Registre clôturé : mouvement refusé (append-only)", "REGISTER_CLOSED");
         const currency = reg.currency ?? await schoolCurrency();
-        const syMov = await this.currentSY(payload?.schoolYear);
         const mv = movRepo.create({ registerId: reg.id, direction: sens, amount: roundMoney(amount, currency), currency, motive: payload?.motif ?? payload?.motive ?? "", reference: payload?.reference ?? null, movementDate: new Date(), schoolYear: syMov, idempotencyKey: payload?.idempotencyKey ?? null } as any);
         const saved: any = await movRepo.save(mv as any);
         return ok(saved, "Mouvement enregistré (append-only)");
@@ -540,16 +696,28 @@ export class AccountingService {
   }
 
   async teacherHours(params: any = {}): Promise<Envelope<any>> {
+    let sy: string;
+    try {
+      sy = await this.strictSY((params as any)?.schoolYear ?? (params as any)?.school_year, "teacher:hours");
+    } catch (e) {
+      return fail(e instanceof Error ? e.message : "Année scolaire invalide", "VALIDATION");
+    }
     try {
       const month = params?.month ?? monthKey();
       if (!/^\d{4}-\d{2}$/.test(month)) return fail("Mois invalide (YYYY-MM)", "VALIDATION");
+      // STRICT : mois hors année → [] (jamais de fuite inter-années).
+      const { schoolYearOfMonthKey } = await import("../lib/schoolYear");
+      const monthCanon = schoolYearOfMonthKey(month);
+      if (monthCanon !== sy) {
+        return ok({ items: [], schoolYear: sy, empty: true }, `Aucune heure (mois ${month} hors année ${sy})`);
+      }
       const ds = AppDataSource.getInstance();
       const logRepo = ds.getRepository(TeacherHourLogEntity);
       const profRepo = ds.getRepository(ProfessorEntity);
       const slipRepo = ds.getRepository(SalarySlipEntity);
       const payRepo = ds.getRepository(ProfessorPaymentEntity);
       const logs: any[] = await logRepo.find({ where: { month } as any });
-      if (!logs.length) return ok({ items: [], empty: true }, `Aucune heure pour ${month}`);
+      if (!logs.length) return ok({ items: [], schoolYear: sy, empty: true }, `Aucune heure pour ${month}`);
       const byProf = new Map<number, any[]>();
       for (const l of logs) { const a = byProf.get(l.professorId) ?? []; a.push(l); byProf.set(l.professorId, a); }
       const rows: any[] = [];
@@ -587,16 +755,30 @@ export class AccountingService {
           month, slipId: slip?.id ?? null,
         });
       }
-      return ok(rows, `${rows.length} ligne(s) pour ${month}`);
+      return ok(rows, `${rows.length} ligne(s) pour ${month} (${sy})`);
     } catch (e) {
       return fail("Erreur heures enseignants", e instanceof Error ? e.message : String(e));
     }
   }
 
-  async teacherValidate(id: number, month?: string): Promise<Envelope<any>> {
+  async teacherValidate(id: number, month?: string, schoolYear?: string | { schoolYear?: string }): Promise<Envelope<any>> {
+    let sy: string;
+    try {
+      const raw = typeof schoolYear === "string" ? schoolYear : (schoolYear as any)?.schoolYear ?? (schoolYear as any)?.school_year;
+      const { resolveStrictSchoolYear } = await import("../lib/yearGuard");
+      sy = await resolveStrictSchoolYear(raw ?? undefined, "teacher:validate");
+    } catch (e) {
+      return fail(e instanceof Error ? e.message : "Année scolaire invalide", "VALIDATION");
+    }
     try {
       const ds = AppDataSource.getInstance();
       const m = month ?? monthKey();
+      if (!/^\d{4}-\d{2}$/.test(m)) return fail("Mois invalide (YYYY-MM)", "VALIDATION");
+      // STRICT : mois hors année → refus VALIDATION (écriture).
+      const { schoolYearOfMonthKey } = await import("../lib/schoolYear");
+      if (schoolYearOfMonthKey(m) !== sy) {
+        return fail(`Mois ${m} hors année scolaire ${sy}`, "VALIDATION");
+      }
       // NOTE better-sqlite3 : pas d'isolation SERIALIZABLE (incompatible) — transaction
       // standard suffit (1 writer SQLite sérialisé). Verrou pessimistic_write conservé
       // avec fallback si le driver le refuse.
@@ -622,10 +804,25 @@ export class AccountingService {
   }
 
   async teacherPay(id: number, month?: string, extra: any = {}): Promise<Envelope<any>> {
+    let sy: string;
+    try {
+      const { resolveStrictSchoolYear } = await import("../lib/yearGuard");
+      sy = await resolveStrictSchoolYear((extra as any)?.schoolYear ?? (extra as any)?.school_year, "teacher:pay");
+    } catch (e) {
+      return fail(e instanceof Error ? e.message : "Année scolaire invalide", "VALIDATION");
+    }
     try {
       const ds = AppDataSource.getInstance();
       const m = month ?? monthKey();
       if (!/^\d{4}-\d{2}$/.test(m)) return fail("Mois invalide (YYYY-MM)", "VALIDATION");
+      // STRICT : mois hors année explicite/résolue → refus VALIDATION (écriture).
+      const { schoolYearOfMonthKey } = await import("../lib/schoolYear");
+      const monthCanon = schoolYearOfMonthKey(m);
+      // Si schoolYear explicite fourni : le mois doit appartenir à l'année.
+      const explicitSY = (extra as any)?.schoolYear ?? (extra as any)?.school_year;
+      if (explicitSY != null && String(explicitSY).trim() !== "" && monthCanon !== sy) {
+        return fail(`Mois ${m} hors année scolaire ${sy}`, "VALIDATION");
+      }
       // NOTE better-sqlite3 : pas d'isolation SERIALIZABLE (incompatible) — transaction
       // standard suffit (1 writer SQLite sérialisé). Verrou pessimistic_write conservé
       // avec fallback si le driver le refuse.
@@ -750,18 +947,73 @@ export class AccountingService {
     }
   }
 
-  /** Lecture seule : liste des paiements profs (façade pour paymentService/events). */
+  /**
+   * Lecture seule : liste des paiements profs STRICTEMENT par année (façade pour paymentService/events).
+   * - Pas de colonne schoolYear (dérivé : month civil YYYY-MM → canon sept-août, repli created_at).
+   * - schoolYear absent/invalide → année courante (compat + défaut strict, jamais global).
+   * - Filtre SQL fenêtre 09/N→08/N+1 (month IS NULL conservé = legacy) + filet mémoire
+   *   month→canon (cohérence dashboard getRecentProfessorPayments). Mois explicite
+   *   hors année → [] (strict). Année vide → [].
+   */
   async professorPaymentsList(filters: any = {}): Promise<Envelope<any>> {
+    let sy: string;
+    try {
+      sy = await this.strictSY((filters as any)?.schoolYear ?? (filters as any)?.school_year, "professor:payments:list");
+    } catch (e) {
+      return fail(e instanceof Error ? e.message : "Année scolaire invalide", "VALIDATION");
+    }
     try {
       const ds = AppDataSource.getInstance();
       const repo = ds.getRepository(ProfessorPaymentEntity);
+      const startY = Number(String(sy).slice(0, 4));
+      const months: string[] = Number.isFinite(startY)
+        ? [`${startY}-09`, `${startY}-10`, `${startY}-11`, `${startY}-12`,
+           `${startY + 1}-01`, `${startY + 1}-02`, `${startY + 1}-03`, `${startY + 1}-04`,
+           `${startY + 1}-05`, `${startY + 1}-06`, `${startY + 1}-07`, `${startY + 1}-08`]
+        : [];
+      const explicitMonth = filters?.month && /^\d{4}-\d{2}$/.test(String(filters.month))
+        ? String(filters.month) : null;
+      if ((filters as any)?.month != null && String((filters as any).month).trim() !== "" && !explicitMonth) {
+        return fail(`Mois invalide (attendu YYYY-MM, reçu "${String((filters as any).month).slice(0, 16)}")`, "VALIDATION");
+      }
+      // Mois explicite hors fenêtre année → strict vide (anti fuite inter-années).
+      if (explicitMonth && months.length && !months.includes(explicitMonth)) {
+        return ok([], `0 paiement(s) professeur (mois ${explicitMonth} hors année ${sy})`);
+      }
       const where: any = {};
-      if (filters?.month && /^\d{4}-\d{2}$/.test(String(filters.month))) where.month = filters.month;
+      if (explicitMonth) where.month = explicitMonth;
       if (filters?.professorId) where.professorId = Number(filters.professorId);
       if (filters?.status) where.isPaid = filters.status === "paid";
       if (typeof filters?.isPaid === "boolean") where.isPaid = filters.isPaid;
-      const items: any[] = await repo.find({ where, relations: ["professor"] as any, order: { month: "DESC", id: "DESC" } as any }).catch(() => []);
-      return ok(items, `${items.length} paiement(s) professeur`);
+      const qb = repo.createQueryBuilder("p")
+        .leftJoinAndSelect("p.professor", "professor")
+        .orderBy("p.month", "DESC").addOrderBy("p.id", "DESC");
+      let idx = 0;
+      for (const [k, v] of Object.entries(where)) {
+        qb.andWhere(`p.${k} = :v${idx}`, { [`v${idx}`]: v }); idx++;
+      }
+      if (months.length && !explicitMonth) {
+        qb.andWhere("(p.month IS NULL OR p.month IN (:...months))", { months });
+      }
+      qb.andWhere("p.deleted_at IS NULL");
+      const raw: any[] = await qb.getMany().catch(() => []);
+      // Filet mémoire month→canon (repli created_at), strict au canon.
+      const scoped = raw.filter((p: any) => {
+        const m = p?.month != null ? String(p.month).trim().slice(0, 7) : "";
+        const mm = /^(\d{4})-(\d{2})$/.exec(m);
+        if (mm) {
+          const yy = Number(mm[1]); const mo = Number(mm[2]);
+          const canon = mo >= 9 ? `${yy}-${yy + 1}` : `${yy - 1}-${yy}`;
+          return canon === sy;
+        }
+        const fallback = p?.created_at ?? (p as any)?.createdAt;
+        if (fallback == null || fallback === "") return true; // legacy sans date conservée
+        const d = fallback instanceof Date ? fallback : new Date(String(fallback));
+        if (Number.isNaN(d.getTime())) return true;
+        const y = d.getFullYear(); const mo = d.getMonth();
+        return (mo >= 8 ? `${y}-${y + 1}` : `${y - 1}-${y}`) === sy;
+      });
+      return ok(scoped, `${scoped.length} paiement(s) professeur (${sy})`);
     } catch (e) {
       return fail("Erreur liste paiements profs", e instanceof Error ? e.message : String(e));
     }
@@ -769,8 +1021,13 @@ export class AccountingService {
 
   /** B3: stats paiements profs scopées par schoolYear (mois 09→08, défaut année courante). */
   async professorPaymentsStats(filters: any = {}): Promise<Envelope<any>> {
+    let sy: string;
     try {
-      const sy = await this.currentSY((filters as any)?.schoolYear);
+      sy = await this.strictSY((filters as any)?.schoolYear ?? (filters as any)?.school_year, "professor:payments:stats");
+    } catch (e) {
+      return fail(e instanceof Error ? e.message : "Année scolaire invalide", "VALIDATION");
+    }
+    try {
       const ds = AppDataSource.getInstance();
       const repo = ds.getRepository(ProfessorPaymentEntity);
       // Fenêtre scolaire 09/N → 08/N+1 (month YYYY-MM). Sans schoolYear explicite
@@ -797,24 +1054,208 @@ export class AccountingService {
     }
   }
 
-  /** Mise à jour limitée (whitelist) : ne touche jamais montant/net/référence/caisse. */
+  /**
+   * Mise à jour whitelistée prof : comment/type/paymentMethod/isPaid + amount/netAmount.
+   * Référence PAY-ENS-YYYY-XXXX jamais modifiée. Si amount change → ajustement caisse
+   * append-only (OUT si hausse, IN si baisse) + synchro bulletin netAmount, même transaction.
+   */
   async professorPaymentUpdate(id: number, patch: any = {}): Promise<Envelope<any>> {
     try {
       const ds = AppDataSource.getInstance();
-      const repo = ds.getRepository(ProfessorPaymentEntity);
-      const pay: any = await repo.findOne({ where: { id } });
-      if (!pay || pay.deleted_at) return fail("Paiement professeur introuvable", "NOT_FOUND");
-      const allowed: any = {};
-      if (typeof patch?.comment === "string") allowed.comment = patch.comment;
-      if (typeof patch?.paymentMethod === "string") allowed.paymentMethod = patch.paymentMethod;
-      if (typeof patch?.type === "string") allowed.type = patch.type;
-      if (typeof patch?.isPaid === "boolean") allowed.isPaid = patch.isPaid;
-      if (!Object.keys(allowed).length) return fail("Aucun champ modifiable (comment/type/paymentMethod/isPaid)", "VALIDATION");
-      Object.assign(pay, allowed);
-      const saved = await repo.save(pay);
-      return ok(saved, "Paiement professeur mis à jour");
+      const hasAmount = patch?.amount !== undefined || patch?.netAmount !== undefined;
+      if (!hasAmount) {
+        const repo = ds.getRepository(ProfessorPaymentEntity);
+        const pay: any = await repo.findOne({ where: { id } });
+        if (!pay || pay.deleted_at) return fail("Paiement professeur introuvable", "NOT_FOUND");
+        const allowed: any = {};
+        if (typeof patch?.comment === "string") allowed.comment = patch.comment;
+        if (typeof patch?.paymentMethod === "string") allowed.paymentMethod = patch.paymentMethod;
+        if (typeof patch?.type === "string") allowed.type = patch.type;
+        if (typeof patch?.isPaid === "boolean") allowed.isPaid = patch.isPaid;
+        if (!Object.keys(allowed).length) return fail("Aucun champ modifiable (comment/type/paymentMethod/isPaid/amount)", "VALIDATION");
+        Object.assign(pay, allowed);
+        const saved = await repo.save(pay);
+        return ok(saved, "Paiement professeur mis à jour");
+      }
+      return await ds.transaction(async (man) => {
+        const repo = man.getRepository(ProfessorPaymentEntity);
+        const movRepo = man.getRepository(CashMovementEntity);
+        const slipRepo = man.getRepository(SalarySlipEntity);
+        const pay: any = await repo.findOne({ where: { id } });
+        if (!pay || pay.deleted_at) return fail("Paiement professeur introuvable", "NOT_FOUND");
+        const currency = (pay as any).currency ?? await schoolCurrency();
+        const rawNew = patch?.amount !== undefined ? patch.amount : patch.netAmount;
+        const newNet = roundMoney(toNum(rawNew), currency);
+        if (!(newNet >= 0)) return fail("Montant invalide : net >= 0 requis", "VALIDATION");
+        const oldNet = toNum((pay as any).netAmount ?? (pay as any).amount);
+        if (typeof patch?.comment === "string") (pay as any).comment = patch.comment;
+        if (typeof patch?.paymentMethod === "string") (pay as any).paymentMethod = patch.paymentMethod;
+        if (typeof patch?.type === "string") (pay as any).type = patch.type;
+        if (typeof patch?.isPaid === "boolean") (pay as any).isPaid = patch.isPaid;
+        (pay as any).amount = newNet;
+        (pay as any).netAmount = newNet;
+        const saved: any = await repo.save(pay);
+        // Synchro bulletin (best-effort, même tx).
+        try {
+          let slip: any = null;
+          if ((pay as any).salarySlipId) slip = await slipRepo.findOne({ where: { id: (pay as any).salarySlipId } }).catch(() => null);
+          if (!slip) slip = await slipRepo.findOne({ where: { professorId: (pay as any).professorId, month: (pay as any).month } as any }).catch(() => null);
+          if (slip) { slip.netAmount = newNet; await slipRepo.save(slip); }
+        } catch { /* best-effort */ }
+        const delta = newNet - oldNet;
+        if (delta !== 0) {
+          // Must-fix vétéran : clé UUID fraîche OBLIGATOIRE (VALIDATION si absente/invalide),
+          // plus de fallback déterministe prof-pay-update-{id}-{newNet} (réutilisable → doublons).
+          // Alias tolérés : `idempotencyKey` | `key` | `idempotency_key`.
+          const rawKey = (patch as any)?.idempotencyKey ?? (patch as any)?.key ?? (patch as any)?.idempotency_key;
+          if (!isUuidKey(rawKey)) return fail("Clé d'idempotence UUID fraîche requise pour professorPaymentUpdate (idempotencyKey manquant/invalide)", "VALIDATION");
+          const adjKey = `prof-pay-update-${String(rawKey).trim()}`;
+          const existingAdj = await movRepo.findOne({ where: { idempotencyKey: adjKey } as any }).catch(() => null);
+          if (existingAdj) return ok(saved, "Paiement professeur déjà mis à jour (idempotent)");
+          let syPay = "";
+          try {
+            const mm = /^(\d{4})-(\d{2})$/.exec(String((pay as any)?.month ?? ""));
+            if (mm) { const yy = Number(mm[1]); const mo = Number(mm[2]); syPay = mo >= 9 ? `${yy}-${yy + 1}` : `${yy - 1}-${yy}`; }
+            else syPay = await this.currentSY((patch as any)?.schoolYear);
+          } catch { syPay = await this.currentSY((patch as any)?.schoolYear); }
+          await movRepo.save(movRepo.create({
+            direction: delta > 0 ? "OUT" : "IN",
+            amount: Math.abs(delta), currency,
+            motive: `Ajustement paie enseignant #${(pay as any).professorId} ${(pay as any).month} (${oldNet}→${newNet})`.slice(0, 255),
+            reference: (pay as any)?.reference ?? undefined,
+            movementDate: new Date(), schoolYear: syPay, idempotencyKey: adjKey,
+          } as any));
+        }
+        return ok(saved, "Paiement professeur mis à jour (montant + caisse ajustés)");
+      });
     } catch (e) {
       return fail("Erreur mise à jour paiement prof", e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  /**
+   * Annulation comptable paie prof : soft-delete via deleted_at + contre-écriture
+   * CashMovement IN (original OUT) dans la même transaction + tag [Annulé: motif].
+   * Jamais de DELETE SQL.
+   * Must-fix vétéran — idempotence par cycle : idempotencyKey UUID OBLIGATOIRE
+   * (VALIDATION sinon), plus de clé fixe prof-pay-cancel-{id}. Rejeu même clé →
+   * idempotent ; déjà annulé (autre clé) → idempotent sans double IN ;
+   * cancel→restore→re-cancel avec clés fraîches → contre-écriture à chaque cycle.
+   */
+  async professorPaymentCancel(id: number, motif?: string, idempotencyKey?: string): Promise<Envelope<any>> {
+    try {
+      if (!Number.isFinite(Number(id))) return fail("Paiement invalide (id requis)", "VALIDATION");
+      // Tolérance d'appel : `motif` peut porter l'UUID (appel à 2 args).
+      let key = idempotencyKey;
+      let reasonIn: string | undefined = motif;
+      if (!isUuidKey(key) && isUuidKey(reasonIn)) {
+        key = reasonIn;
+        reasonIn = "";
+      }
+      if (!isUuidKey(key)) return fail("Clé d'idempotence UUID fraîche requise pour professorPaymentCancel (idempotencyKey manquant/invalide)", "VALIDATION");
+      const cancelKey = `prof-pay-cancel-${String(key).trim()}`;
+      const ds = AppDataSource.getInstance();
+      return await ds.transaction(async (man) => {
+        const repo = man.getRepository(ProfessorPaymentEntity);
+        const movRepo = man.getRepository(CashMovementEntity);
+        const slipRepo = man.getRepository(SalarySlipEntity);
+        const pay: any = await repo.findOne({ where: { id } });
+        if (!pay) return fail("Paiement professeur introuvable", "NOT_FOUND");
+        const existing = await movRepo.findOne({ where: { idempotencyKey: cancelKey } as any }).catch(() => null);
+        if (existing) {
+          if (!(pay as any)?.deleted_at) {
+            (pay as any).deleted_at = new Date();
+            await repo.save(pay);
+          }
+          return ok(pay, "Paiement déjà annulé (idempotent)");
+        }
+        if ((pay as any)?.deleted_at) return ok(pay, "Paiement déjà annulé (idempotent)");
+        const reason = String(reasonIn ?? "").trim().slice(0, 200) || "sans motif";
+        let syPay = "";
+        try {
+          const mm = /^(\d{4})-(\d{2})$/.exec(String((pay as any)?.month ?? ""));
+          if (mm) { const yy = Number(mm[1]); const mo = Number(mm[2]); syPay = mo >= 9 ? `${yy}-${yy + 1}` : `${yy - 1}-${yy}`; }
+          else syPay = await this.currentSY(undefined);
+        } catch { syPay = await this.currentSY(undefined); }
+        (pay as any).comment = `${String((pay as any)?.comment ?? "").trim()} [Annulé: ${reason}]`.trim().slice(0, 500) || `[Annulé: ${reason}]`;
+        (pay as any).deleted_at = new Date();
+        const saved: any = await repo.save(pay);
+        await movRepo.save(movRepo.create({
+          direction: "IN",
+          amount: toNum((pay as any).netAmount ?? (pay as any).amount),
+          currency: (pay as any).currency ?? await schoolCurrency(),
+          motive: `Contre-écriture annulation paie #${id} (${reason})`.slice(0, 255),
+          reference: (pay as any)?.reference ?? `ANN-ENS-${id}`,
+          movementDate: new Date(), schoolYear: syPay, idempotencyKey: cancelKey,
+        } as any));
+        try {
+          let slip: any = null;
+          if ((pay as any).salarySlipId) slip = await slipRepo.findOne({ where: { id: (pay as any).salarySlipId } }).catch(() => null);
+          if (!slip) slip = await slipRepo.findOne({ where: { professorId: (pay as any).professorId, month: (pay as any).month } as any }).catch(() => null);
+          if (slip && slip.status === "paye") { slip.status = "valide"; await slipRepo.save(slip); }
+        } catch { /* best-effort */ }
+        return ok(saved, `Paie professeur #${id} annulée avec contre-écriture`);
+      });
+    } catch (e) {
+      return fail("Erreur annulation paie prof", e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  /** Restauration paie prof : lève le soft-delete + contre-écriture OUT (même transaction).
+   * Must-fix vétéran — clé par cycle (UUID obligatoire, VALIDATION sinon).
+   * Signature (id, motif?, key?) : le 2e arg peut porter la clé (façade à 2 args)
+   * ou un motif optionnel (IPC à 3 args) — résolu sans faux-VALIDATION.
+   */
+  async professorPaymentRestore(id: number, motifOrKey?: string, maybeKey?: string): Promise<Envelope<any>> {
+    try {
+      if (!Number.isFinite(Number(id))) return fail("Paiement invalide (id requis)", "VALIDATION");
+      const idempotencyKey = isUuidKey(maybeKey) ? maybeKey : isUuidKey(motifOrKey) ? motifOrKey : undefined;
+      if (!isUuidKey(idempotencyKey)) return fail("Clé d'idempotence UUID fraîche requise pour professorPaymentRestore (idempotencyKey manquant/invalide)", "VALIDATION");
+      const restoreKey = `prof-pay-restore-${String(idempotencyKey).trim()}`;
+      const ds = AppDataSource.getInstance();
+      return await ds.transaction(async (man) => {
+        const repo = man.getRepository(ProfessorPaymentEntity);
+        const movRepo = man.getRepository(CashMovementEntity);
+        const slipRepo = man.getRepository(SalarySlipEntity);
+        const pay: any = await repo.findOne({ where: { id } as any, withDeleted: true } as any).catch(() => null)
+          ?? await repo.findOne({ where: { id } }).catch(() => null);
+        if (!pay) return fail("Paiement professeur introuvable", "NOT_FOUND");
+        const existing = await movRepo.findOne({ where: { idempotencyKey: restoreKey } as any }).catch(() => null);
+        if (existing) {
+          if ((pay as any)?.deleted_at) {
+            (pay as any).deleted_at = null as any;
+            await repo.save(pay);
+          }
+          return ok(pay, "Paiement déjà restauré (idempotent)");
+        }
+        if (!(pay as any)?.deleted_at) return ok(pay, "Paiement déjà actif (idempotent)");
+        let syPay = "";
+        try {
+          const mm = /^(\d{4})-(\d{2})$/.exec(String((pay as any)?.month ?? ""));
+          if (mm) { const yy = Number(mm[1]); const mo = Number(mm[2]); syPay = mo >= 9 ? `${yy}-${yy + 1}` : `${yy - 1}-${yy}`; }
+          else syPay = await this.currentSY(undefined);
+        } catch { syPay = await this.currentSY(undefined); }
+        (pay as any).deleted_at = null as any;
+        (pay as any).comment = `${String((pay as any)?.comment ?? "").trim()} [Restauré]`.trim().slice(0, 500);
+        const saved: any = await repo.save(pay);
+        await movRepo.save(movRepo.create({
+          direction: "OUT",
+          amount: toNum((pay as any).netAmount ?? (pay as any).amount),
+          currency: (pay as any).currency ?? await schoolCurrency(),
+          motive: `Contre-écriture restauration paie #${id}`.slice(0, 255),
+          reference: (pay as any)?.reference ?? `RES-ENS-${id}`,
+          movementDate: new Date(), schoolYear: syPay, idempotencyKey: restoreKey,
+        } as any));
+        try {
+          let slip: any = null;
+          if ((pay as any).salarySlipId) slip = await slipRepo.findOne({ where: { id: (pay as any).salarySlipId } }).catch(() => null);
+          if (!slip) slip = await slipRepo.findOne({ where: { professorId: (pay as any).professorId, month: (pay as any).month } as any }).catch(() => null);
+          if (slip) { slip.status = "paye"; slip.paymentId = (pay as any).id; await slipRepo.save(slip); }
+        } catch { /* best-effort */ }
+        return ok(saved, `Paie professeur #${id} restaurée avec contre-écriture`);
+      });
+    } catch (e) {
+      return fail("Erreur restauration paie prof", e instanceof Error ? e.message : String(e));
     }
   }
 

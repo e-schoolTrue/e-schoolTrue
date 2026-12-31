@@ -1,10 +1,11 @@
-import { Entity, PrimaryGeneratedColumn, Column, ManyToOne, ManyToMany, JoinTable, JoinColumn, DeleteDateColumn, UpdateDateColumn, CreateDateColumn } from "typeorm";
+import { Entity, PrimaryGeneratedColumn, Column, ManyToOne, ManyToMany, JoinTable, JoinColumn, DeleteDateColumn, UpdateDateColumn, CreateDateColumn, Index } from "typeorm";
 import { ProfessorEntity } from "./professor";
 import { GradeEntity } from "./grade";
 import { CourseEntity } from "./course";
 import { TEACHING_TYPE } from "../../command";
 
 @Entity("teaching_assignment")
+@Index("IDX_teaching_assignment_schoolYear", ["schoolYear"])
 export class TeachingAssignmentEntity {
     @PrimaryGeneratedColumn()
     id!: number;
@@ -45,6 +46,18 @@ export class TeachingAssignmentEntity {
 
     @Column({ type: 'varchar', nullable: true })
     gradeNames?: string;
+
+    /**
+     * Année scolaire canonique YYYY-YYYY de l'AFFECTATION (pas de l'annuaire).
+     * - NULL = legacy (avant migration 182, backfillé vers l'année porteuse).
+     * - Toute affectation créée après la migration est tamponnée à l'année
+     *   résolue (payload explicite, sinon année courante) — jamais auto-clonée
+     *   par yearService.cloneYearConfigs (TeachingAssignmentEntity sanctuarisé).
+     * - Le dashboard compte les profs via cette colonne en STRICT (NULL exclus) :
+     *   0 en année vide tant qu'aucune réaffectation manuelle.
+     */
+    @Column({ type: 'varchar', length: 9, nullable: true })
+    schoolYear?: string | null;
 
     @DeleteDateColumn()
     deleted_at?: Date;

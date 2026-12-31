@@ -35,6 +35,14 @@
   },
   "win": {
     icon: "dist/icon.ico",
+    // Fix 1.2.5 build win32 sous Linux/Wine : rcedit via wine-staging
+    // (winCodeSign: `wine rcedit-ia32.exe --set-version-string --set-icon`)
+    // est tué (signal: killed). `signAndEditExecutable: false` saute
+    // l'étape rcedit : l'exe garde l'icône/métadonnées par défaut sans
+    // estampillage version/icône — acceptable en distribution interne.
+    // Alternative long terme : builder Windows natif / CI Windows pour
+    // retrouver version-info + icône estampillées et signature.
+    "signAndEditExecutable": false,
     "target": [
       {
         "target": "nsis",
@@ -57,6 +65,17 @@
   ],
 
   // Configuration NSIS pour l'installateur Windows
+  // Fix 1.2.3 "Eschool ne peut pas être fermé" :
+  // - guid stable explicite : évite les changements d'UpgradeCode entre builds
+  //   (sans guid, electron-builder en dérive un de l'appId -> risque de
+  //   double entrée Ajout/Suppression + update qui ne remplace pas l'exe).
+  // - include build/installer.nsh : customInit ferme Eschool.exe (WM_CLOSE
+  //   + Sleep 3s, fallback taskkill /F, boucle retry) avant copie fichiers.
+  // - runAfterFinish:false : ne relance pas l'app depuis l'installeur
+  //   (c'est autoUpdater.quitAndInstall(false, true) qui relance).
+  // - differentialPackage:false : full nupkg pour 1.2.3, évite un delta
+  //   corrompu hérité de 1.2.2 ; réactiver le différentiel en 1.2.4+.
+  // - deleteAppDataOnUninstall:false : protège %APPDATA%/eschool/database.db.
   "nsis": {
     "oneClick": false,
     "perMachine": false,
@@ -64,7 +83,11 @@
     "deleteAppDataOnUninstall": false,
     "createDesktopShortcut": true,
     "createStartMenuShortcut": true,
-    "shortcutName": "eSchool"
+    "shortcutName": "eSchool",
+    "guid": "7c9e2c4a-8b1e-4f2a-9c3d-1a2b3c4d5e6f",
+    "runAfterFinish": false,
+    "differentialPackage": false,
+    "include": "build/installer.nsh"
   },
   "linux": {
     "target": [

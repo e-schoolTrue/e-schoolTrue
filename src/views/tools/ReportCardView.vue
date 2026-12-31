@@ -227,6 +227,11 @@ import { ref, computed, onMounted, reactive, watchEffect } from 'vue';
 import { Document, Check, Search, Reading, Star } from '@element-plus/icons-vue';
 import { ElMessage } from 'element-plus';
 import GradeCalculationDetail from '@/components/grade/GradeCalculationDetail.vue';
+import { useYearStore } from '@/stores/yearStore';
+
+function scopedYear(): string | undefined {
+  try { return useYearStore().currentSchoolYear || undefined } catch { return undefined }
+}
 
 interface Student {
   id: number;
@@ -434,8 +439,9 @@ const onClassChange = async () => {
 
   loading.value = true;
   try {
-    // Charger les élèves
-    const studentsRes = await window.ipcRenderer.invoke('student:getByGrade', selectedClassId.value);
+    // Charger les élèves — scopé année ({ gradeId, schoolYear }).
+    const syStudents = scopedYear();
+    const studentsRes = await window.ipcRenderer.invoke('student:getByGrade', syStudents ? { gradeId: selectedClassId.value, schoolYear: syStudents } : selectedClassId.value);
     if (studentsRes.success) {
       students.value = studentsRes.data || [];
     }
@@ -467,11 +473,13 @@ const loadConfig = async () => {
   if (!selectedClassId.value) return;
 
   try {
+    const syCfg = scopedYear();
     const configRes = await window.ipcRenderer.invoke('grade-config:get', {
       schoolId: schoolId.value,
       classId: selectedClassId.value,
       subjectId: null,
-      period: selectedPeriod.value
+      period: selectedPeriod.value,
+      ...(syCfg ? { schoolYear: syCfg } : {}),
     });
 
     if (configRes.success && configRes.data) {
@@ -528,10 +536,12 @@ const loadStudentGrades = async () => {
         gradesData[course.id!][category.id] = null;
       }
 
+      const syGet = scopedYear();
       const gradesRes = await window.ipcRenderer.invoke('gradeEntry:get', {
         studentId: selectedStudent.value.id,
         courseId: course.id,
-        period: selectedPeriod.value
+        period: selectedPeriod.value,
+        ...(syGet ? { schoolYear: syGet } : {}),
       });
 
       if (generation !== loadGeneration) return;
@@ -826,11 +836,13 @@ const saveAll = async () => {
 
 
       if (gradesToSave.length > 0) {
+        const sySave = scopedYear();
         const savePayload = {
           studentId: selectedStudent.value.id,
           courseId: course.id,
           period: selectedPeriod.value,
-          grades: gradesToSave
+          grades: gradesToSave,
+          ...(sySave ? { schoolYear: sySave } : {}),
         };
         
         

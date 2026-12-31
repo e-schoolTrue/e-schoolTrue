@@ -6,23 +6,28 @@ vi.mock('element-plus', () => ({
   ElMessage: { error: vi.fn(), success: vi.fn(), info: vi.fn(), warning: vi.fn() },
 }))
 
+const coveringPrim = [{ name: 'Année', start: new Date('2025-09-01'), end: new Date('2026-06-30') }]
+const coveringSecLater = [{ name: 'Année', start: new Date('2025-11-01'), end: new Date('2026-07-31') }]
+const coveringLegacy = [{ name: 'Année', start: new Date('2023-09-01'), end: new Date('2024-06-30') }]
+
 const yPrim = {
-  id: 10, schoolYear: '2025-2026', level: 'PRIMAIRE', isCurrent: true, status: 'active' as const,
-  periodConfigurations: [], created_at: '', updated_at: '',
+  id: 10, schoolYear: '2025-2026', level: 'PRIMAIRE', isCurrent: false, status: 'active' as const,
+  periodConfigurations: coveringPrim, created_at: '', updated_at: '',
 }
 const ySec = {
   id: 11, schoolYear: '2025-2026', level: 'SECONDAIRE', isCurrent: false, status: 'active' as const,
-  periodConfigurations: [], created_at: '', updated_at: '',
+  periodConfigurations: coveringSecLater, created_at: '', updated_at: '',
 }
 const yLegacy = {
   id: 2, schoolYear: '2023-2024',
-  periodConfigurations: [], isCurrent: false, status: 'closed' as const,
+  periodConfigurations: coveringLegacy, isCurrent: false, status: 'closed' as const,
   created_at: '', updated_at: '',
 }
 
 /**
- * yearStore 3 niveaux — `getCurrent(level)` / `isReadOnlyFor(level)`.
- * - Courante du niveau prioritaire, repli legacy ouvert.
+ * yearStore 3 niveaux — RÈGLE DATE : `getCurrent(level, at)` = today ∈ [start,end].
+ * - Couvrante du niveau prioritaire, repli legacy couvrant, sinon null.
+ * - AUCUN fallback flag/isCurrent, AUCUN fallback plus récente.
  * - Verrou par niveau indépendant du verrou global.
  */
 describe('yearStore 3 niveaux', () => {
@@ -37,22 +42,33 @@ describe('yearStore 3 niveaux', () => {
     delete (window as any).ipcRenderer
   })
 
-  it('getCurrent(level) retourne la courante du niveau', () => {
+  it('getCurrent(level) retourne la couvrante par date du niveau', () => {
     const store = useYearStore()
     store.list = [{ ...yPrim }, { ...ySec }] as any
-    expect(store.getCurrent('PRIMAIRE')?.id).toBe(10)
-    expect(store.getCurrent('SECONDAIRE')).toBeNull()
-    expect(store.isReadOnlyFor('PRIMAIRE')).toBe(false)
-    expect(store.isReadOnlyFor('SECONDAIRE')).toBe(true)
+    const at = new Date('2025-10-15T12:00:00')
+    // PRIMAIRE couvre (01/09 → 30/06), SECONDAIRE démarre 01/11 → null.
+    expect(store.getCurrent('PRIMAIRE', at)?.id).toBe(10)
+    expect(store.getCurrent('SECONDAIRE', at)).toBeNull()
+    expect(store.isReadOnlyFor('PRIMAIRE')).toBe(true) // today réel hors plage test → verrou (date du jour)
+    // Vérification date-injectée via getCurrent uniquement (isReadOnlyFor utilise today).
   })
 
-  it('repli legacy : année globale ouverte visible de tous les niveaux', () => {
+  it('repli legacy : année globale ouverte couvrant today visible de tous les niveaux', () => {
     const store = useYearStore()
-    const openLegacy = { ...yLegacy, status: 'active' as const, isCurrent: true }
+    const openLegacy = { ...yLegacy, status: 'active' as const, isCurrent: false }
     store.list = [openLegacy] as any
-    expect(store.getCurrent('PRIMAIRE')?.id).toBe(2)
-    expect(store.getCurrent('SECONDAIRE')?.id).toBe(2)
+    const at = new Date('2023-10-15T12:00:00')
+    expect(store.getCurrent('PRIMAIRE', at)?.id).toBe(2)
+    expect(store.getCurrent('SECONDAIRE', at)?.id).toBe(2)
     expect(store.hasLegacyYears).toBe(true)
+  })
+
+  it('hors plage → null (vacances/inter-année, aucun fallback)', () => {
+    const store = useYearStore()
+    store.list = [{ ...yPrim }, { ...ySec }] as any
+    const at = new Date('2025-08-15T12:00:00')
+    expect(store.getCurrent('PRIMAIRE', at)).toBeNull()
+    expect(store.getCurrent('SECONDAIRE', at)).toBeNull()
   })
 
   it('yearsByLevel regroupe + isole LEGACY', () => {

@@ -291,9 +291,9 @@
             </template>
           </el-table-column>
 
-          <el-table-column 
-            label="Actions" 
-            width="220" 
+          <el-table-column
+            label="Actions"
+            width="320"
             fixed="right"
             align="center"
           >
@@ -326,6 +326,33 @@
                   <el-icon><Plus /></el-icon>
                 </el-button>
                 </el-tooltip>
+                <el-tooltip content="Modifier le dernier paiement" placement="top">
+                <el-button
+                  type="primary"
+                  size="small"
+                  @click="editStudentPayment(row)"
+                >
+                  <el-icon><Edit /></el-icon>
+                </el-button>
+                </el-tooltip>
+                <el-tooltip content="Annuler le dernier paiement" placement="top">
+                <el-button
+                  type="danger"
+                  size="small"
+                  @click="cancelStudentPayment(row)"
+                >
+                  <el-icon><Delete /></el-icon>
+                </el-button>
+                </el-tooltip>
+                <el-tooltip content="Restaurer le paiement (lève l'annulation)" placement="top">
+                <el-button
+                  type="success"
+                  size="small"
+                  @click="restoreStudentPayment(row)"
+                >
+                  <el-icon><Refresh /></el-icon>
+                </el-button>
+                </el-tooltip>
               </el-button-group>
             </template>
           </el-table-column>
@@ -351,6 +378,7 @@
       v-model:visible="paymentDialogVisible"
       :student="selectedStudent"
       :config="getConfigForStudent(selectedStudent)"
+      :payment="selectedPayment"
       @payment-added="handlePaymentAdded"
     />
 
@@ -367,8 +395,9 @@
 
 <script setup lang="ts">
 import { ref, onMounted, watch } from "vue";
-import { ElMessage } from "element-plus";
-import { Plus, Document, Download, Refresh, Printer, Discount, Money, Wallet, Search, Filter, School } from "@element-plus/icons-vue";
+import { ElMessage, ElMessageBox } from "element-plus";
+import { strictInvoke } from "@/utils/ipc";
+import { Plus, Document, Download, Refresh, Printer, Discount, Money, Wallet, Search, Filter, School, Edit, Delete } from "@element-plus/icons-vue";
 import PaymentDialog from '@/components/payment/PaymentDialog.vue';
 import PaymentHistoryDialog from '@/components/payment/PaymentHistory.vue';
 import PaymentHistoryMini from '@/components/payment/PaymentHistoryMini.vue';
@@ -394,8 +423,27 @@ import {
 import { PaymentAnnualConfig } from "@/types/payment";
 import { YearRepartition } from "@/types/year";
 import { useYearStore } from "@/stores/yearStore";
+import { matchesSchoolYearValue } from "@/utils/schoolYear";
 import { useRouter } from "vue-router";
-import { isNoSecretError, mapAccountingError, openGuardedForm } from "@/composables/useAccountingGuard";
+import { ensureUnlock, isAccountingLockError, isNoSecretError, mapAccountingError, openGuardedForm } from "@/composables/useAccountingGuard";
+
+function uuidv4(): string {
+  const c = window.crypto as unknown as { randomUUID?: () => string };
+  if (c?.randomUUID) return c.randomUUID();
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (ch) => {
+    const r = (Math.random() * 16) | 0;
+    return (ch === 'x' ? r : (r & 0x3) | 0x8).toString(16);
+  });
+}
+
+// Scopé année du menu : `payment:getByStudent` accepte { studentId, schoolYear }.
+function scopedStudentPaymentArg(studentId: number): number | { studentId: number; schoolYear: string } {
+  try {
+    const y = useYearStore().currentSchoolYear;
+    if (y) return { studentId, schoolYear: y };
+  } catch { /* fail-open */ }
+  return studentId;
+}
 
 interface Student {
   id: number;
@@ -484,7 +532,10 @@ const router = useRouter();
 
 const loadPaymentConfigs = async () => {
   try {
-    const result = await window.ipcRenderer.invoke("payment:getConfigs");
+    // Scopé année du menu (canal `payment:getConfigs` accepte string nue ou { schoolYear }).
+    let schoolYear: string | undefined;
+    try { schoolYear = useYearStore().currentSchoolYear || undefined; } catch { schoolYear = undefined; }
+    const result = await window.ipcRenderer.invoke("payment:getConfigs", schoolYear ? { schoolYear } : undefined);
     if (result?.success && Array.isArray(result.data)) {
       const newConfigs = new Map<number, PaymentConfig>();
       result.data.forEach((config: PaymentConfig) => {
@@ -582,9 +633,10 @@ const loadStudents = async () => {
     if (result.success !== false && result.data !== undefined && result.data !== null) {
       const payload = Array.isArray(result.data) ? { students: result.data, total: result.data.length } : result.data;
       const fetched: Student[] = payload.students ?? [];
-      // Repli client : le backend ignore `schoolYear` — on filtre ici.
+      // Repli client legacy-aware : le serveur fait foi via `schoolYearMatchValues`
+      // ('2026' matche '2026-2027', vide conservé).
       students.value = filters.value.schoolYear
-        ? fetched.filter((s) => (s.schoolYear || '') === filters.value.schoolYear)
+        ? fetched.filter((s) => matchesSchoolYearValue(s.schoolYear, filters.value.schoolYear as string))
         : fetched;
       totalStudents.value = payload.total ?? payload.students?.length ?? 0;
 
@@ -617,7 +669,11 @@ const loadStudents = async () => {
 
 const loadStudentPayments = async (studentId: number) => {
   try {
-    const result = await window.ipcRenderer.invoke('payment:getByStudent', studentId);
+    // Scopé année du menu (`payment:getByStudent` accepte { studentId, schoolYear }).
+    let schoolYear: string | undefined;
+    try { schoolYear = useYearStore().currentSchoolYear || undefined; } catch { schoolYear = undefined; }
+    const arg = schoolYear ? { studentId, schoolYear } : studentId;
+    const result = await window.ipcRenderer.invoke('payment:getByStudent', arg);
     if (result.success && result.data) {
       paymentAmounts.value.set(studentId, result.data);
     } else {
@@ -644,12 +700,15 @@ const handleFilter = () => {
     loadStudents();
 };
 
+const selectedPayment = ref<{ id: number; amount: number; paymentType: string; paymentMethod: string; comment?: string; studentId: number } | null>(null);
+
 const openPaymentDialog = async (student: Student) => {
   // Garde d'OUVERTURE : popup AVANT l'ouverture du PaymentDialog.
   // Annuler/NO_SECRET_SET -> ne pas ouvrir. Double garde au submit conservée (PaymentDialog).
   try {
     await openGuardedForm(() => {
       selectedStudent.value = student;
+      selectedPayment.value = null;
       paymentDialogVisible.value = true;
     });
   } catch (err) {
@@ -658,6 +717,207 @@ const openPaymentDialog = async (student: Student) => {
       void router.push('/comptabilite/setup');
     }
   }
+};
+
+// MODIFIER UI : Edit → openGuardedForm fresh<60s (force+frais) + selectedPayment + dialog.
+// Opère sur le dernier paiement ACTIF de l'élève (tri id/date DESC, exclut soft-deleted).
+// Ne jamais utiliser pays[pays.length-1] brut : l'ordre backend n'est pas garanti.
+type ManagedPay = { id?: number; amount?: number; paymentType?: string; type?: string; paymentMethod?: string; comment?: string; created_at?: string; createdAt?: string; deleted_at?: unknown; deletedAt?: unknown; deleted?: unknown; status?: string };
+function pickLatestActivePayment<T extends ManagedPay>(pays: T[]): T | null {
+  const actives = (Array.isArray(pays) ? pays : []).filter((p) =>
+    !(p as ManagedPay)?.deleted_at && !(p as ManagedPay)?.deletedAt && !(p as ManagedPay)?.deleted
+    && String((p as ManagedPay)?.status ?? '').toLowerCase() !== 'cancelled'
+    && (p as ManagedPay)?.id != null,
+  );
+  if (!actives.length) return null;
+  const ts = (p: ManagedPay): number => {
+    const raw = p.created_at ?? p.createdAt;
+    const t = raw ? new Date(String(raw)).getTime() : NaN;
+    return Number.isFinite(t) ? t : 0;
+  };
+  return [...actives].sort((a, b) => (ts(b) - ts(a)) || (Number(b.id ?? 0) - Number(a.id ?? 0)))[0] ?? null;
+}
+
+const editStudentPayment = async (student: Student) => {
+  let opened = false;
+  try {
+    opened = await openGuardedForm(async () => undefined);
+  } catch (err) {
+    if (isNoSecretError(err)) {
+      ElMessage.warning(mapAccountingError(err));
+      void router.push('/comptabilite/setup');
+    }
+    return;
+  }
+  if (!opened) return;
+  try {
+    await ensureUnlock({ force: true, fresh: true });
+  } catch (guardErr) {
+    if (isNoSecretError(guardErr)) {
+      ElMessage.warning(mapAccountingError(guardErr));
+      void router.push('/comptabilite/setup');
+    } else if (isAccountingLockError(guardErr)) {
+      ElMessage.warning(mapAccountingError(guardErr));
+    }
+    return;
+  }
+  let last: { id?: number; amount?: number; paymentType?: string; type?: string; paymentMethod?: string; comment?: string } | null = null;
+  try {
+    const data = await strictInvoke<{ payments?: Array<{ id?: number; amount?: number; paymentType?: string; type?: string; paymentMethod?: string; comment?: string }> }>('payment:getByStudent', scopedStudentPaymentArg(student.id));
+    const pays = Array.isArray(data?.payments) ? data.payments : [];
+    last = pickLatestActivePayment(pays);
+  } catch (err) {
+    ElMessage.error(err instanceof Error ? err.message : 'Chargement du paiement impossible');
+    return;
+  }
+  if (!last?.id) {
+    ElMessage.warning('Aucun paiement à modifier pour cet élève');
+    return;
+  }
+  selectedStudent.value = student;
+  selectedPayment.value = {
+    id: Number(last.id),
+    amount: Number(last.amount ?? 0),
+    paymentType: String(last.paymentType ?? (last as { type?: string }).type ?? 'tuition'),
+    paymentMethod: String(last.paymentMethod ?? 'cash'),
+    comment: String(last.comment ?? ''),
+    studentId: student.id,
+  };
+  paymentDialogVisible.value = true;
+};
+
+// ANNULER UI : prompt motif optionnel + strictInvoke payment:cancel {id, motif, idempotencyKey}.
+// Traçabilité backend : comment taggé [Annulé: motif].
+const cancelStudentPayment = async (student: Student) => {
+  let opened = false;
+  try {
+    opened = await openGuardedForm(async () => undefined);
+  } catch (err) {
+    if (isNoSecretError(err)) {
+      ElMessage.warning(mapAccountingError(err));
+      void router.push('/comptabilite/setup');
+    }
+    return;
+  }
+  if (!opened) return;
+  let last: { id?: number; amount?: number } | null = null;
+  try {
+    const data = await strictInvoke<{ payments?: Array<{ id?: number; amount?: number }> }>('payment:getByStudent', scopedStudentPaymentArg(student.id));
+    const pays = Array.isArray(data?.payments) ? data.payments : [];
+    last = pickLatestActivePayment(pays);
+  } catch (err) {
+    ElMessage.error(err instanceof Error ? err.message : 'Chargement du paiement impossible');
+    return;
+  }
+  if (!last?.id) {
+    ElMessage.warning('Aucun paiement à annuler pour cet élève');
+    return;
+  }
+  let motif = '';
+  try {
+    const res = await ElMessageBox.prompt(
+      `Annuler le dernier paiement de ${student.firstname} ${student.lastname} ? Motif optionnel — tracé [Annulé: motif]. Action irréversible côté caisse (contre-écriture).`,
+      'Annuler le paiement',
+      { inputPlaceholder: 'Motif (optionnel) — ex : erreur de saisie, doublon…', confirmButtonText: 'Oui, annuler', cancelButtonText: 'Retour', type: 'warning' },
+    );
+    motif = String((res as { value?: unknown })?.value ?? '').trim().slice(0, 200);
+  } catch { return; }
+  try {
+    await ensureUnlock({ force: true, fresh: true });
+  } catch (guardErr) {
+    if (isNoSecretError(guardErr)) {
+      ElMessage.warning(mapAccountingError(guardErr));
+      void router.push('/comptabilite/setup');
+    } else if (isAccountingLockError(guardErr)) {
+      ElMessage.warning(mapAccountingError(guardErr));
+    }
+    return;
+  }
+  const payloadWithKey = { id: last.id, motif, idempotencyKey: uuidv4() };
+  try {
+    await strictInvoke('payment:cancel', payloadWithKey);
+  } catch (ipcErr) {
+    if (!isAccountingLockError(ipcErr)) {
+      ElMessage.error(ipcErr instanceof Error ? ipcErr.message : 'Annulation impossible');
+      return;
+    }
+    try {
+      await ensureUnlock({ force: true, fresh: true });
+      await strictInvoke('payment:cancel', payloadWithKey);
+    } catch (retryErr) {
+      ElMessage.error(retryErr instanceof Error ? retryErr.message : 'Annulation impossible');
+      return;
+    }
+  }
+  ElMessage.success('Paiement annulé avec succès');
+  await loadStudentPayments(student.id);
+};
+
+// RESTAURER UI : payment:restore (lève le soft-delete + contre-écriture IN).
+// La liste payment:getByStudent exclut les annulés (deleted_at filtré backend) : la restauration
+// se fait depuis l'historique (PaymentHistory) quand la ligne annulée est visible ; ici on expose
+// la même action sur le dernier id connu (idempotent : "déjà actif" si rien à restaurer).
+const restoreStudentPayment = async (student: Student) => {
+  let opened = false;
+  try {
+    opened = await openGuardedForm(async () => undefined);
+  } catch (err) {
+    if (isNoSecretError(err)) {
+      ElMessage.warning(mapAccountingError(err));
+      void router.push('/comptabilite/setup');
+    }
+    return;
+  }
+  if (!opened) return;
+  let last: { id?: number } | null = null;
+  try {
+    const data = await strictInvoke<{ payments?: Array<{ id?: number }> }>('payment:getByStudent', scopedStudentPaymentArg(student.id));
+    const pays = Array.isArray(data?.payments) ? data.payments : [];
+    last = pickLatestActivePayment(pays);
+  } catch (err) {
+    ElMessage.error(err instanceof Error ? err.message : 'Chargement du paiement impossible');
+    return;
+  }
+  if (!last?.id) {
+    ElMessage.warning('Aucun paiement à restaurer pour cet élève (voir historique)');
+    return;
+  }
+  try {
+    await ElMessageBox.confirm(
+      `Restaurer le paiement #${last.id} de ${student.firstname} ${student.lastname} ? (contre-écriture IN)`,
+      'Restaurer le paiement',
+      { confirmButtonText: 'Oui, restaurer', cancelButtonText: 'Retour', type: 'info' },
+    );
+  } catch { return; }
+  try {
+    await ensureUnlock({ force: true, fresh: true });
+  } catch (guardErr) {
+    if (isNoSecretError(guardErr)) {
+      ElMessage.warning(mapAccountingError(guardErr));
+      void router.push('/comptabilite/setup');
+    } else if (isAccountingLockError(guardErr)) {
+      ElMessage.warning(mapAccountingError(guardErr));
+    }
+    return;
+  }
+  const payloadWithKey = { id: last.id, idempotencyKey: uuidv4() };
+  try {
+    await strictInvoke('payment:restore', payloadWithKey);
+  } catch (ipcErr) {
+    if (!isAccountingLockError(ipcErr)) {
+      ElMessage.error(ipcErr instanceof Error ? ipcErr.message : 'Restauration impossible');
+      return;
+    }
+    try {
+      await ensureUnlock({ force: true, fresh: true });
+      await strictInvoke('payment:restore', payloadWithKey);
+    } catch (retryErr) {
+      ElMessage.error(retryErr instanceof Error ? retryErr.message : 'Restauration impossible');
+      return;
+    }
+  }
+  ElMessage.success('Paiement restauré avec succès');
+  await loadStudentPayments(student.id);
 };
 
 const showPaymentHistory = (student: Student) => {
@@ -674,6 +934,7 @@ const handlePaymentAdded = async () => {
     await loadStudentPayments(selectedStudent.value.id);
   }
   paymentDialogVisible.value = false;
+  selectedPayment.value = null;
 };
 
 const exportToExcel = async () => {
@@ -697,9 +958,9 @@ const exportToExcel = async () => {
     }
 
     let allStudents: Student[] = Array.isArray(result.data) ? result.data : (result.data.students ?? []);
-    // Repli client (backend sans filtre `schoolYear`).
+    // Repli client legacy-aware (serveur fait foi via `schoolYearMatchValues`).
     if (filters.value.schoolYear) {
-      allStudents = allStudents.filter((s) => (s.schoolYear || '') === filters.value.schoolYear);
+      allStudents = allStudents.filter((s) => matchesSchoolYearValue(s.schoolYear, filters.value.schoolYear as string));
     }
 
     // 2. Fetch payment info for all students
@@ -786,7 +1047,7 @@ const printReceiptCasy = async (student: Student) => {
       return res;
     };
     const [payRaw, schoolRaw] = await Promise.all([
-      invoke('payment:getByStudent', student.id).catch(() => null),
+      invoke('payment:getByStudent', scopedStudentPaymentArg(student.id)).catch(() => null),
       invoke('school:get').catch(() => null),
     ]);
     const payData = (unwrap(payRaw) ?? {}) as {
@@ -831,7 +1092,25 @@ const printReceiptCasy = async (student: Student) => {
     const totalPaye = Number(payData.totalPaid ?? 0);
     const solde = Number(payData.totalRemaining ?? Math.max(0, net - totalPaye));
     const paidTuition = Number(payData.paidTuition ?? 0);
-    const monthly = buildCasyMonthlyGrid(coutAnnuel, paidTuition);
+    // FIX aperçu local R-… : ordre live scopé grade + année élève (Maths LAST_FIRST → "Juin, Octobre à Mai").
+    // Avant : buildCasyMonthlyGrid sans order → FIRST_FIRST ("Octobre à Juin").
+    const gradeIdForOrder =
+      (student as unknown as { grade?: { id?: unknown }; gradeId?: unknown; grade_id?: unknown }).grade?.id ??
+      (student as unknown as { gradeId?: unknown }).gradeId ??
+      (student as unknown as { grade_id?: unknown }).grade_id;
+    let receiptSchoolYear: string | undefined;
+    try {
+      receiptSchoolYear =
+        String(student.schoolYear ?? '').trim() ||
+        String(useYearStore().currentSchoolYear ?? '').trim() ||
+        String((schoolInfo.schoolYear ?? '') as string).trim() ||
+        undefined;
+    } catch {
+      receiptSchoolYear = String(student.schoolYear ?? ((schoolInfo.schoolYear ?? '') as string) ?? '').trim() || undefined;
+    }
+    const { fetchLiveImputationOrder } = await import('@/composables/useImputationOrder');
+    const liveOrder = await fetchLiveImputationOrder(gradeIdForOrder, receiptSchoolYear).catch(() => 'FIRST_FIRST' as const);
+    const monthly = buildCasyMonthlyGrid(coutAnnuel, paidTuition, undefined, liveOrder);
     let tranches = buildCasyTranchesFallback(coutAnnuel, paidTuition);
     try {
       const trancheRaw = (unwrap(await invoke('tranche-config:all').catch(() => null)) ?? []) as Array<{ grade?: { id?: number }; tranches?: Array<{ name?: string; tranchName?: string; amount?: number }> }>;
@@ -849,7 +1128,7 @@ const printReceiptCasy = async (student: Student) => {
       schoolName: String(schoolInfo.name ?? 'COMPLEXE SCOLAIRE'),
       schoolTels: String(schoolInfo.phone ?? '—'),
       schoolEmail: String(schoolInfo.email ?? '—'),
-      schoolYear: String((student.schoolYear ?? schoolInfo.schoolYear ?? '') || '—'),
+      schoolYear: String((receiptSchoolYear ?? String(schoolInfo.schoolYear ?? '')) || '—'),
       logo: logoBase64 || undefined,
       numero,
       maskedRef: maskRef(''),
@@ -894,13 +1173,14 @@ void printReceipt;
 const exportToPdf = async () => {
   loadingPdf.value = true;
   try {
-    // 1. Récupérer les données
+    // 1. Récupérer les données — scopé année du menu (comme `loadStudents`).
     const result = await window.ipcRenderer.invoke('student:all', {
       page: 1,
       pageSize: totalStudents.value === 0 ? 1000 : totalStudents.value,
       filters: {
         studentFullName: filters.value.studentFullName,
-        grade: filters.value.grade
+        grade: filters.value.grade,
+        schoolYear: filters.value.schoolYear,
       }
     });
 
@@ -911,6 +1191,10 @@ const exportToPdf = async () => {
     }
 
     let allStudents: Student[] = Array.isArray(result.data) ? result.data : (result.data.students ?? []);
+    // Repli client legacy-aware (serveur fait foi via `schoolYearMatchValues`).
+    if (filters.value.schoolYear) {
+      allStudents = allStudents.filter((s) => matchesSchoolYearValue(s.schoolYear, filters.value.schoolYear as string));
+    }
     await Promise.all(allStudents.map((s: Student) => loadStudentPayments(s.id)));
 
     // Calculer les dates d'échéance
@@ -1177,8 +1461,11 @@ const getScholarshipAmount = (student: Student) => {
 </script>
 <style scoped>
 .payment-management {
-  height: 100vh;
+  height: calc(100vh - 70px);
   background-color: var(--el-bg-color-page);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
 }
 
 .payment-header {
@@ -1221,6 +1508,9 @@ const getScholarshipAmount = (student: Student) => {
 }
 
 .payment-content {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
   padding: 0 20px 20px;
 }
 

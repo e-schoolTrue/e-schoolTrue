@@ -88,17 +88,46 @@ export class HomeworkService {
         }
     }
 
-    async getHomeworkByGrade(gradeId: number): Promise<ResultType<Homework[]>> {
+    // STRICT par année (dérivé dueDate→canon sept-août, sans migration).
+    // schoolYear absent → année courante + warn ; invalide → VALIDATION (error).
+    // Année vide → []. Écriture libre (dueDate fait foi).
+    async getHomeworkByGrade(gradeId: number | { gradeId?: number; id?: number; schoolYear?: string }, schoolYear?: string): Promise<ResultType<Homework[]>> {
+        let gid: number;
+        let rawSY: unknown = schoolYear;
+        if (gradeId != null && typeof gradeId === "object") {
+            gid = Number((gradeId as any)?.gradeId ?? (gradeId as any)?.id ?? NaN);
+            rawSY = (gradeId as any)?.schoolYear ?? schoolYear;
+        } else {
+            gid = Number(gradeId);
+        }
+        if (!Number.isFinite(gid) || gid <= 0) {
+            return { success: false, data: null, message: "Classe invalide (gradeId requis)", error: "VALIDATION" };
+        }
+        let sy: string;
+        try {
+            const { resolveStrictSchoolYear } = await import("../lib/yearGuard");
+            sy = await resolveStrictSchoolYear(rawSY, "homework:getByGrade");
+        } catch (e) {
+            return { success: false, data: null, message: e instanceof Error ? e.message : "Année scolaire invalide", error: "VALIDATION" };
+        }
         try {
             const homework = await this.homeworkRepository.find({
-                where: { grade: { id: gradeId } },
+                where: { grade: { id: gid } },
                 relations: ['course', 'professor', 'grade']
+            });
+            const scoped = (homework as any[]).filter((h: any) => {
+                const raw = h?.dueDate;
+                if (raw == null || raw === "") return false; // sans date → exclu (strict)
+                const d = raw instanceof Date ? raw : new Date(String(raw));
+                if (Number.isNaN(d.getTime())) return false;
+                const y = d.getFullYear(); const mo = d.getMonth();
+                return (mo >= 8 ? `${y}-${y + 1}` : `${y - 1}-${y}`) === sy;
             });
 
             return {
                 success: true,
-                data: homework as unknown as Homework[],
-                message: "Devoirs récupérés avec succès",
+                data: scoped as unknown as Homework[],
+                message: `Devoirs récupérés avec succès (${sy})`,
                 error: null
             };
         } catch (error) {

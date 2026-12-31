@@ -585,7 +585,8 @@ const revalidatePeriodFields = () => {
   align-items: center;
   height: calc(100vh - 160px); /* Hauteur du viewport moins header/footer wizard */
   max-height: 750px; /* Ou une autre valeur fixe si désiré, ou la retirer pour 100vh */
-  overflow: hidden; 
+  overflow-y: auto;
+  min-height: 0;
 }
 
 .info-text {
@@ -611,6 +612,7 @@ const revalidatePeriodFields = () => {
   flex-grow: 1; /* Prend toute la hauteur disponible MOINS les autres éléments flex */
   min-height: 0; /* Crucial pour que flex-grow fonctionne correctement avec le scroll */
   margin-bottom: 0; /* La marge est gérée par le padding des boutons */
+  overflow-y: auto;
 }
 
 .year-repartition-form {

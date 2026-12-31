@@ -75,6 +75,36 @@ export function civilYearFromSchoolYear(v: unknown): string | null {
 }
 
 /**
+ * Année scolaire canonique d'un mois civil "YYYY-MM" (09→N-N+1, sinon N-1-N).
+ * Retourne null si format invalide.
+ */
+export function schoolYearOfMonthKey(month: unknown): string | null {
+  if (typeof month !== "string") return null;
+  const m = /^(\d{4})-(\d{2})$/.exec(month.trim());
+  if (!m) return null;
+  const yy = Number(m[1]);
+  const mo = Number(m[2]);
+  if (!Number.isFinite(yy) || !Number.isFinite(mo) || mo < 1 || mo > 12) return null;
+  return mo >= 9 ? `${yy}-${yy + 1}` : `${yy - 1}-${yy}`;
+}
+
+/**
+ * Fenêtre des 12 mois civils d'une année scolaire canonique (09/N → 08/N+1).
+ * Retourne [] si année non canonique.
+ */
+export function schoolYearMonths(sy: string): string[] {
+  const m = /^(\d{4})-(\d{4})$/.exec(String(sy ?? "").trim());
+  if (!m) return [];
+  const a = Number(m[1]);
+  if (!Number.isFinite(a) || Number(m[2]) !== a + 1) return [];
+  return [
+    `${a}-09`, `${a}-10`, `${a}-11`, `${a}-12`,
+    `${a + 1}-01`, `${a + 1}-02`, `${a + 1}-03`, `${a + 1}-04`,
+    `${a + 1}-05`, `${a + 1}-06`, `${a + 1}-07`, `${a + 1}-08`,
+  ];
+}
+
+/**
  * Valeurs à matcher pour un filtre année (canon + civil), sans doublon.
  * - filtre '2026' (civil) -> ['<canon-normalisé>', '2026']
  * - filtre '2026-2027' (canon) -> ['2026-2027', '2026']

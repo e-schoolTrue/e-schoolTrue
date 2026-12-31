@@ -103,6 +103,9 @@ onMounted(async () => {
   // Verrou : ré-applique l'année du menu après warm.
   await fetchCurrentSchoolYear();
   if (yearStore.currentSchoolYear) filterForm.schoolYear = yearStore.currentSchoolYear;
+  // Bug 2026-2027 : la liste chargeait le global avant tout filtre.
+  // Auto-émets au mount avec l'année courante si déjà renseignée.
+  if (filterForm.schoolYear) emit('filter', { ...filterForm });
 });
 </script>
 

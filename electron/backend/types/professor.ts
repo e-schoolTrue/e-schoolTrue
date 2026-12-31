@@ -19,6 +19,8 @@ export interface IProfessorData {
 export interface ITeachingAssignment {
     id: number;
     schoolType: 'PRIMARY' | 'SECONDARY';
+    /** Année scolaire canonique de l'AFFECTATION (réaffectation manuelle par année). */
+    schoolYear?: string | null;
     class?: {
         id: number;
         name: string;
@@ -87,6 +89,8 @@ export interface IProfessorServiceParams {
             classId?: number;
             courseId?: number;
             gradeIds?: number[] | string;
+            /** Année de l'affectation (réinscription prof manuelle). Défaut : année courante. */
+            schoolYear?: string;
         };
     };
     updateProfessor: {
@@ -103,6 +107,8 @@ export interface IProfessorServiceParams {
                 classId?: number;
                 courseId?: number;
                 gradeIds?: number[] | string;
+                /** Année de l'affectation (réinscription prof manuelle). Défaut : année courante. */
+                schoolYear?: string;
             };
         };
     };

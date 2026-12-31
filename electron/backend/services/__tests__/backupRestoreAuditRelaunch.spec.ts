@@ -101,6 +101,9 @@ beforeEach(async () => {
     .mockResolvedValue(undefined);
   vi.spyOn(svc as unknown as { invalidateSyncCursors: () => Promise<void> }, 'invalidateSyncCursors')
     .mockResolvedValue(undefined);
+  // Neutralise le rejeu auto des migrations post-swap (couvert par restoreAutoMigrate.spec.ts).
+  vi.spyOn(svc as unknown as { runPostReplaceMigrations: () => Promise<{ ran: string[]; backupPath: string }> }, 'runPostReplaceMigrations')
+    .mockResolvedValue({ ran: [], backupPath: '' });
 });
 
 afterEach(async () => {

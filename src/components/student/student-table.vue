@@ -79,6 +79,7 @@
         :max-height="tableHeight"
         :header-cell-style="headerStyle"
         row-class-name="student-table-row"
+        empty-text="Aucun élève inscrit — passez par Réinscription"
       >
         <el-table-column
           prop="matricule"

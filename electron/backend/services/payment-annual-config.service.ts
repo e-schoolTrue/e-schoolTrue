@@ -27,14 +27,26 @@ export class PaymentAnnualConfigService {
   }
 
   async findAll(): Promise<PaymentAnnualConfigEntity[]> {
-    return this.annualConfigRepo.find({
+    const rows = await this.annualConfigRepo.find({
       relations: ["grade", "tranches", "tranches.entries"],
       order: {
         grade: {
           name: 'ASC'
-        }
+        },
+        tranches: {
+          position: 'ASC',
+          id: 'ASC',
+        },
       }
     });
+    // Ordre d'imputation/affichage : position puis id (migration 180).
+    for (const r of rows) {
+      if (Array.isArray((r as any)?.tranches)) {
+        (r as any).tranches.sort((a: any, b: any) =>
+          (Number(a?.position ?? 0) - Number(b?.position ?? 0)) || (Number(a?.id ?? 0) - Number(b?.id ?? 0)));
+      }
+    }
+    return rows;
   }
 
   async findOne(id: number): Promise<PaymentAnnualConfigEntity | null> {
@@ -58,10 +70,11 @@ export class PaymentAnnualConfigService {
 
       const savedAnnualConfig = await queryRunner.manager.save(annualConfig);
 
-      const trancheEntities = data.tranches.map(trancheData => {
+      const trancheEntities = data.tranches.map((trancheData, idx) => {
         const tranche = new TranchConfigEntity();
         tranche.tranchName = trancheData.name;
         tranche.amount = trancheData.amount;
+        tranche.position = idx;
         tranche.paymentAnnualConfig = savedAnnualConfig;
         return tranche;
       });
@@ -104,10 +117,11 @@ export class PaymentAnnualConfigService {
       }
 
       // Create new tranches
-      const newTrancheEntities = data.tranches.map(trancheData => {
+      const newTrancheEntities = data.tranches.map((trancheData, idx) => {
         const tranche = new TranchConfigEntity();
         tranche.tranchName = trancheData.name;
         tranche.amount = trancheData.amount;
+        tranche.position = idx;
         tranche.paymentAnnualConfig = annualConfig;
         return tranche;
       });

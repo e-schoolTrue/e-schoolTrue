@@ -9,43 +9,52 @@ import { ProfessorPaymentEntity } from "../entities/professorPayment";
 import { IDashboardServiceResponse, IRecentPayment, IRecentAbsence, IProfessorRecentPayment, IAbsenceStats } from "../types/dashboard";
 import { StudentService } from "./studentService";
 
+/**
+ * Helpers de dérivation d'année scolaire (données SANS colonne schoolYear).
+ * - Paie profs : `month` civil "YYYY-MM" (mois de paie) → canon via règle sept-août ;
+ *   repli `created_at` si mois absent/illisible.
+ * - Absences : `date` du planning → canon via règle sept-août.
+ * Comparaison STRICTE au canon (pas de fallback global) : année vide → 0 / [] / {}.
+ */
+function schoolYearOfCivilMonth(month: unknown, fallback: unknown): string | null {
+    const m = month != null ? String(month).trim().slice(0, 7) : "";
+    const parsed = /^(\d{4})-(\d{2})$/.exec(m);
+    if (parsed) {
+        const ref = new Date(Number(parsed[1]), Number(parsed[2]) - 1, 15);
+        if (!Number.isNaN(ref.getTime())) {
+            const y = ref.getFullYear();
+            const mo = ref.getMonth();
+            return mo >= 8 ? `${y}-${y + 1}` : `${y - 1}-${y}`;
+        }
+    }
+    return schoolYearOfDate(fallback);
+}
+
+function schoolYearOfDate(d: unknown): string | null {
+    if (d == null || d === "") return null;
+    const ref = d instanceof Date ? d : new Date(String(d));
+    if (Number.isNaN(ref.getTime())) return null;
+    const y = ref.getFullYear();
+    const mo = ref.getMonth();
+    return mo >= 8 ? `${y}-${y + 1}` : `${y - 1}-${y}`;
+}
+
 export class DashboardService {
     /**
-     * Verrou année scolaire : effectif scopé sur l'année du login quand elle est
-     * passée explicitement (le frontend envoie toujours l'année du login).
-     * Sans paramètre : délégation historique à `StudentService` (aucun changement).
-     * Lignes legacy sans schoolYear conservées (rétro-compat).
+     * Verrou année scolaire : effectif TOUJOURS scopé (source unique StudentService).
+     * - schoolYear absent/invalide → année courante (compat + warn côté StudentService).
+     * - Filtre IN canon + civil (legacy '2026' matché) ; lignes sans année exclues (strict).
      */
     async getTotalStudents(schoolYear?: string): Promise<ResultType> {
         try {
             const studentService = new StudentService();
-            const result = await studentService.getTotalStudents();
-            if (schoolYear == null || schoolYear === '') {
-                return {
-                    success: result.success,
-                    data: result.data,
-                    message: result.message ?? "",
-                    error: result.error
-                };
-            }
-            // Scopage explicite : recompte filtré sur l'année du login.
-            try {
-                const { resolveTargetSchoolYear } = await import("../lib/yearGuard");
-                const { matchesSchoolYearValue } = await import("../lib/schoolYear");
-                const { StudentEntity } = await import("../entities/students");
-                const sy = await resolveTargetSchoolYear(schoolYear);
-                const repo = AppDataSource.getInstance().getRepository(StudentEntity);
-                const all: Array<{ schoolYear?: unknown }> = await repo.find({} as never);
-                const scoped = all.filter((s) => matchesSchoolYearValue(s?.schoolYear, sy));
-                return { success: true, data: scoped.length, message: result.message ?? "", error: result.error };
-            } catch {
-                return {
-                    success: result.success,
-                    data: result.data,
-                    message: result.message ?? "",
-                    error: result.error
-                };
-            }
+            const result = await studentService.getTotalStudents(schoolYear);
+            return {
+                success: result.success,
+                data: result.data,
+                message: result.message ?? "",
+                error: result.error
+            };
         } catch (error) {
             return {
                 success: false,
@@ -56,11 +65,34 @@ export class DashboardService {
         }
     }
 
-    async getTotalProfessors(): Promise<ResultType> {
+    /**
+     * Verrou année scolaire : effectif profs = DISTINCT profs ayant ≥1 AFFECTATION
+     * sur l'année (TeachingAssignmentEntity.schoolYear, migration 182).
+     * - schoolYear absent/invalide → année courante (jamais global).
+     * - Filtre STRICT IN (canon + civil legacy) ; affectations sans année exclues.
+     * - Annuaire ProfessorEntity reste GLOBAL (vivier) : non compté ici.
+     * → 0 en année vide tant qu'aucune réaffectation manuelle.
+     */
+    async getTotalProfessors(schoolYear?: string): Promise<ResultType> {
         try {
+            const { resolveTargetSchoolYear } = await import("../lib/yearGuard");
+            const { schoolYearMatchValues } = await import("../lib/schoolYear");
+            const sy = await resolveTargetSchoolYear(schoolYear);
+            const sys = schoolYearMatchValues(sy);
             const dataSource = AppDataSource.getInstance();
             const professorRepo = dataSource.getRepository(ProfessorEntity);
-            const count = await professorRepo.count();
+            const rows: Array<{ count: string }> = await professorRepo
+                .createQueryBuilder("professor")
+                .select("COUNT(DISTINCT professor.id)", "count")
+                .innerJoin(
+                    "professor.teaching",
+                    "teaching",
+                    "teaching.schoolYear IN (:...sys)",
+                    { sys }
+                )
+                .where("teaching.deleted_at IS NULL")
+                .getRawMany();
+            const count = Number(rows?.[0]?.count ?? 0) || 0;
 
             return {
                 success: true,
@@ -77,6 +109,12 @@ export class DashboardService {
             };
         }
     }
+
+    /**
+     * Total classes : RÉFÉRENTIEL partagé (GradeEntity sans schoolYear, configs
+     * clonées par ailleurs) — reste volontairement GLOBAL, pas une donnée
+     * intrinsèque d'inscription. Non scopé par année.
+     */
 
     async getTotalClasses(): Promise<ResultType> {
         try {
@@ -100,22 +138,44 @@ export class DashboardService {
         }
     }
 
-    /** Verrou : paiements récents scopés sur l'année du login (tag "Cette année"). */
+    /**
+     * Verrou : paiements récents scopés sur l'année du login (tag "Cette année").
+     * Anti-récidive orphelins (prod 2026-2027 SECONDAIRE supprimée : 7 paiements
+     * orphelins affichés alors que le compteur élèves valait 0) : exige l'élève
+     * joint vivant ET de la même année (filtre student.schoolYear en plus de
+     * payment.schoolYear).
+     * STRICT comme le compteur élèves (StudentService.getTotalStudents : IN
+     * canon+civil, lignes sans année exclues) : paiements NULL/sans année, sans
+     * élève, ou élève d'une autre année/sans année → exclus. La divergence NULL
+     * historique (matchesSchoolYearValue null→true) est volontairement alignée
+     * sur le strict (documenté ici).
+     */
     async getRecentPayments(limit: number = 5, schoolYear?: string): Promise<ResultType> {
         try {
+            const safeLimit = Number.isFinite(Number(limit)) && Number(limit) > 0 ? Math.trunc(Number(limit)) : 5;
             const { resolveTargetSchoolYear } = await import("../lib/yearGuard");
-            const { matchesSchoolYearValue } = await import("../lib/schoolYear");
+            const { schoolYearMatchValues } = await import("../lib/schoolYear");
             const sy = await resolveTargetSchoolYear(schoolYear);
+            const sys = schoolYearMatchValues(sy);
+            const inYearStrict = (v: unknown): boolean => {
+                if (typeof v !== "string") return false;
+                const s = v.trim();
+                return s !== "" && sys.includes(s);
+            };
             const dataSource = AppDataSource.getInstance();
             const paymentRepo = dataSource.getRepository(PaymentEntity);
             const payments = await paymentRepo.find({
                 relations: ['student'],
                 order: { created_at: 'DESC' },
-                take: Math.max(limit * 3, limit + 10)
+                take: Math.max(safeLimit * 3, safeLimit + 10)
             });
-            const scoped = payments.filter((p: unknown) =>
-                matchesSchoolYearValue((p as { schoolYear?: unknown })?.schoolYear, sy)
-            ).slice(0, limit);
+            const scoped = payments.filter((p: unknown) => {
+                const pay = p as { schoolYear?: unknown; student?: { schoolYear?: unknown } | null };
+                if (!inYearStrict(pay?.schoolYear)) return false;
+                const st = pay?.student;
+                if (st == null) return false;
+                return inYearStrict((st as { schoolYear?: unknown })?.schoolYear);
+            }).slice(0, safeLimit);
 
             const formattedPayments: IRecentPayment[] = scoped.map(payment => ({
                 id: payment.id,
@@ -187,17 +247,24 @@ export class DashboardService {
         }
     }
 
-    async getRecentProfessorPayments(limit: number = 5): Promise<ResultType> {
+    /** Verrou : paies profs récentes scopées sur l'année (mois de paie → canon, repli created_at). */
+    async getRecentProfessorPayments(limit: number = 5, schoolYear?: string): Promise<ResultType> {
         try {
+            const { resolveTargetSchoolYear } = await import("../lib/yearGuard");
+            const sy = await resolveTargetSchoolYear(schoolYear);
             const dataSource = AppDataSource.getInstance();
             const professorPaymentRepo = dataSource.getRepository(ProfessorPaymentEntity);
             const payments = await professorPaymentRepo.find({
                 relations: ['professor'],
                 order: { created_at: 'DESC' },
-                take: limit
+                take: Math.max(limit * 3, limit + 10)
             });
+            const scoped = payments.filter((p: unknown) => {
+                const pay = p as { month?: unknown; created_at?: unknown; createdAt?: unknown };
+                return schoolYearOfCivilMonth(pay?.month, pay?.created_at ?? pay?.createdAt) === sy;
+            }).slice(0, limit);
 
-            const formattedPayments: IProfessorRecentPayment[] = payments.map(payment => ({
+            const formattedPayments: IProfessorRecentPayment[] = scoped.map(payment => ({
                 id: payment.id,
                 professorName: `${payment.professor.firstname} ${payment.professor.lastname}`,
                 amount: payment.amount,
@@ -220,8 +287,11 @@ export class DashboardService {
         }
     }
 
-    async getProfessorPaymentStats(): Promise<ResultType> {
+    /** Verrou : courbe paie profs "Cette année" (mois de paie → canon, repli created_at). Année vide → {}. */
+    async getProfessorPaymentStats(schoolYear?: string): Promise<ResultType> {
         try {
+            const { resolveTargetSchoolYear } = await import("../lib/yearGuard");
+            const sy = await resolveTargetSchoolYear(schoolYear);
             const dataSource = AppDataSource.getInstance();
             const professorPaymentRepo = dataSource.getRepository(ProfessorPaymentEntity);
 
@@ -234,8 +304,13 @@ export class DashboardService {
                 .andWhere('payment.created_at <= :endDate', { endDate: new Date() })
                 .orderBy('payment.created_at', 'ASC')
                 .getMany();
+            // Filet mémoire : ne conserve que les paies du mois de paie ∈ année.
+            const scoped = payments.filter((p: unknown) => {
+                const pay = p as { month?: unknown; created_at?: unknown; createdAt?: unknown };
+                return schoolYearOfCivilMonth(pay?.month, pay?.created_at ?? pay?.createdAt) === sy;
+            });
 
-            const monthlyPayments = payments.reduce((acc: { [key: string]: number }, payment:any) => {
+            const monthlyPayments = scoped.reduce((acc: { [key: string]: number }, payment:any) => {
                     const month = new Date(payment.created_at || payment.createdAt).toLocaleString('fr-FR', { month: 'long' });
                 acc[month] = (acc[month] || 0) + payment.amount;
                 return acc;
@@ -257,8 +332,11 @@ export class DashboardService {
         }
     }
 
-    async getRecentAbsences(limit: number = 5): Promise<ResultType> {
+    /** Verrou : absences récentes scopées sur l'année (date planning → canon). Année vide → []. */
+    async getRecentAbsences(limit: number = 5, schoolYear?: string): Promise<ResultType> {
         try {
+            const { resolveTargetSchoolYear } = await import("../lib/yearGuard");
+            const sy = await resolveTargetSchoolYear(schoolYear);
             const dataSource = AppDataSource.getInstance();
             const absenceRepo = dataSource.getRepository(AbsenceEntity);
             
@@ -270,10 +348,14 @@ export class DashboardService {
                 .leftJoinAndSelect('absence.course', 'course')
                 .orderBy('absence.date', 'DESC')
                 .addOrderBy('absence.created_at', 'DESC')
-                .take(limit)
+                .take(Math.max(limit * 3, limit + 10))
                 .getMany();
+            // Filet mémoire : ne conserve que les absences datées de l'année.
+            const scoped = absences
+                .filter((a: unknown) => schoolYearOfDate((a as { date?: unknown })?.date) === sy)
+                .slice(0, limit);
 
-            const formattedAbsences: IRecentAbsence[] = absences.map(absence => {
+            const formattedAbsences: IRecentAbsence[] = scoped.map(absence => {
                 const isProfessor = absence.type === 'PROFESSOR';
                 const name = isProfessor
                     ? (absence.professor ? `${absence.professor.firstname} ${absence.professor.lastname}` : 'Professeur inconnu')
@@ -307,9 +389,12 @@ export class DashboardService {
         }
     }
 
-    async getAbsenceStats(): Promise<ResultType> {
+    /** Verrou : stats absences scopées sur l'année (date planning → canon). Année vide → { student: {}, professor: {} }. */
+    async getAbsenceStats(schoolYear?: string): Promise<ResultType> {
         try {
             logger.debug('=== Service Dashboard - Début getAbsenceStats ===');
+            const { resolveTargetSchoolYear } = await import("../lib/yearGuard");
+            const sy = await resolveTargetSchoolYear(schoolYear);
             
             const dataSource = AppDataSource.getInstance();
             const absenceRepo = dataSource.getRepository(AbsenceEntity);
@@ -326,12 +411,14 @@ export class DashboardService {
                 .where('absence.date >= :startDate', { startDate: lastThreeMonths.toISOString().split('T')[0] })
                 .andWhere('absence.date <= :endDate', { endDate: new Date().toISOString().split('T')[0] })
                 .getMany();
+            // Filet mémoire : ne conserve que les absences datées de l'année.
+            const scoped = absences.filter((a: unknown) => schoolYearOfDate((a as { date?: unknown })?.date) === sy);
 
-            logger.debug('Types des absences trouvées:', absences.map((a:any) => a.type));
+            logger.debug('Types des absences trouvées:', scoped.map((a:any) => a.type));
 
             const absenceStats: IAbsenceStats = { student: {}, professor: {} };
 
-            absences.forEach((absence:any) => {
+            scoped.forEach((absence:any) => {
                 if (absence.type === 'STUDENT' && absence.grade?.name) {
                     const gradeName = absence.grade.name;
                     absenceStats.student[gradeName] = (absenceStats.student[gradeName] || 0) + 1;
@@ -364,16 +451,21 @@ export class DashboardService {
         }
     }
 
+    /**
+     * Agrégation dashboard — `schoolYear` OBLIGATOIRE côté contrat (défaut année
+     * courante serveur, jamais global). Propagée à TOUS les compteurs intrinsèques ;
+     * seul totalClasses reste global (référentiel partagé, cf. getTotalClasses).
+     */
     async getStats(schoolYear?: string): Promise<IDashboardServiceResponse> {
         try {
             const [totalStudents, totalProfessors, totalClasses, recentPayments, recentProfessorPayments, recentAbsences] = 
                 await Promise.all([
                     this.getTotalStudents(schoolYear),
-                    this.getTotalProfessors(),
+                    this.getTotalProfessors(schoolYear),
                     this.getTotalClasses(),
                     this.getRecentPayments(5, schoolYear),
-                    this.getRecentProfessorPayments(5),
-                    this.getRecentAbsences(5)
+                    this.getRecentProfessorPayments(5, schoolYear),
+                    this.getRecentAbsences(5, schoolYear)
                 ]);
 
             return {

@@ -5,6 +5,7 @@ import { ElMessage } from 'element-plus';
 import ProfessorForm from '@/components/professor/professor-form.vue';
 import type { IProfessorServiceParams, IProfessorFile } from '@/types/professor';
 import { SCHOOL_TYPE, type SchoolType, type CivilityType, type FamilySituationType } from '@/types/shared';
+import { useYearStore } from '@/stores/yearStore';
 
 // Définition de l'interface des données du formulaire alignée avec les types
 interface TeachingData {
@@ -131,6 +132,9 @@ const handleSave = async (professorData: ProfessorFormData) => {
         schoolType: professorData.teaching.schoolType,
         classId: professorData.teaching.classId,
         courseId: professorData.teaching.courseId || undefined,
+        // Année de l'AFFECTATION (réinscription prof manuelle) : année du login.
+        // Le backend retombe sur l'année courante si absent — explicite > implicite.
+        schoolYear: useYearStore().currentSchoolYear || undefined,
         gradeIds: Array.isArray(professorData.teaching.selectedClasses) 
           ? professorData.teaching.selectedClasses
           : professorData.teaching.gradeIds 

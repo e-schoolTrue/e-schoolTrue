@@ -200,6 +200,38 @@ describe('PaymentForm', () => {
     wrapper.unmount()
   })
 
+  it('submit payload inclut gradeId pour traçabilité contrat (payment:create)', async () => {
+    const wrapper: any = await mountForm({
+      studentData: { ...studentData, grade: { id: 7 } },
+    })
+    wrapper.vm.form.amount = 15000
+    wrapper.vm.form.paymentType = 'cash'
+    wrapper.vm.form.installmentNumber = 1
+    await nextTick()
+    await wrapper.vm.submitForm()
+    await flushPromises()
+    const createCall = mockInvoke.mock.calls.find(([ch]: any[]) => ch === 'payment:create')
+    expect(createCall).toBeTruthy()
+    expect(createCall![1]).toEqual(expect.objectContaining({ studentId: 1, gradeId: 7 }))
+    wrapper.unmount()
+  })
+
+  it('submit payload gradeId accepte gradeId string et repli prop gradeId', async () => {
+    const wrapper: any = await mountForm({
+      studentData: { ...studentData, gradeId: '12' },
+    })
+    wrapper.vm.form.amount = 15000
+    wrapper.vm.form.paymentType = 'cash'
+    wrapper.vm.form.installmentNumber = 1
+    await nextTick()
+    await wrapper.vm.submitForm()
+    await flushPromises()
+    const createCall = mockInvoke.mock.calls.find(([ch]: any[]) => ch === 'payment:create')
+    expect(createCall).toBeTruthy()
+    expect(createCall![1]).toEqual(expect.objectContaining({ gradeId: 12 }))
+    wrapper.unmount()
+  })
+
   it('scholarship percentage is handled via configData annualAmount and installment calculation', async () => {
     const fullAmount = 200000
     const scholarshipPercent = 50
@@ -256,13 +288,38 @@ describe('PaymentForm', () => {
 
   it('submitForm warns when invalid and does not call ipc', async () => {
     const wrapper: any = await mountForm()
+    // La garde anti-dépassement charge le reste au montage (payment:getByStudent) :
+    // on n'assert que l'absence d'écriture, pas l'absence de toute lecture.
+    mockInvoke.mockClear()
     wrapper.vm.form.amount = 0
     wrapper.vm.form.paymentType = ''
     await nextTick()
     await wrapper.vm.submitForm()
     await flushPromises()
-    expect(mockInvoke).not.toHaveBeenCalled()
+    expect(mockInvoke).not.toHaveBeenCalledWith('payment:create', expect.anything())
     expect(mockElMessage.warning).toHaveBeenCalledWith('Veuillez remplir tous les champs obligatoires')
+    wrapper.unmount()
+  })
+
+  it('submitForm refuse le dépassement (garde anti-dépassement UX, message identique backend)', async () => {
+    mockInvoke.mockImplementation((channel: string) => {
+      if (channel === 'payment:getByStudent') {
+        return Promise.resolve({ success: true, data: { totalRemaining: 5000, totalDue: 120000, totalPaid: 115000 } })
+      }
+      return Promise.resolve({ success: true, data: { id: 1 } })
+    })
+    const wrapper: any = await mountForm()
+    await flushPromises()
+    await nextTick()
+    expect(wrapper.vm.remaining).toBe(5000)
+    wrapper.vm.form.amount = 20000
+    wrapper.vm.form.paymentType = 'cash'
+    wrapper.vm.form.installmentNumber = 1
+    await nextTick()
+    await wrapper.vm.submitForm()
+    await flushPromises()
+    expect(mockInvoke).not.toHaveBeenCalledWith('payment:create', expect.anything())
+    expect(mockElMessage.error).toHaveBeenCalledWith('Dépassement refusé : reste 5000')
     wrapper.unmount()
   })
 

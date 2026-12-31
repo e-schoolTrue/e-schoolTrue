@@ -152,6 +152,13 @@ function makeInMemoryRepo(entityClass: any) {
         qualificationStore.set(entity.id, entity)
         return entity
       }
+      // assignTeaching (hors transaction) : persiste l'affectation tamponnée.
+      if (isTeachingEntity(entityClass) || (entity && typeof entity.schoolType === 'string')) {
+        if (!entity.id) entity.id = idCounters.teaching++
+        if (entity.professor && entity.professor.id) entity.professorId = entity.professor.id
+        teachingStore.set(entity.id, entity)
+        return entity
+      }
       return entity
     }),
     findOne: vi.fn(async (opts: any) => {
@@ -206,6 +213,11 @@ function createQueryBuilderMock(alias: string, entityClass: any) {
       this._relations.push(rel)
       return this
     }),
+    innerJoin: vi.fn(function(this: any, rel: string, alias2: string, cond?: string, params?: any) {
+      this._innerJoin = { rel, alias2, cond, params }
+      return this
+    }),
+    select: vi.fn(function(this: any) { return this }),
     where: vi.fn(function(this: any, clause: string, params: any) {
       this._where.push({ clause, params })
       return this
@@ -235,19 +247,32 @@ function createQueryBuilderMock(alias: string, entityClass: any) {
       const eName = entityClass?.name
       // Professor getAll / search
       if (eName === 'ProfessorEntity') {
+        let list = Array.from(professorStore.values())
+        // Scope annuel : INNER JOIN teachingScoped schoolYear IN sys (STRICT).
+        const sys = this._innerJoin?.params?.sys
+        if (Array.isArray(sys)) {
+          const ids = new Set<number>()
+          for (const t of teachingStore.values()) {
+            if (t && sys.includes(t.schoolYear)) {
+              const pid = t.professor?.id ?? t.professorId
+              if (pid != null) ids.add(Number(pid))
+            }
+          }
+          list = list.filter((p: any) => ids.has(Number(p.id)))
+        }
         // searchProfessors uses where firstname LIKE :query
         const whereClause = this._where.find((w: any) => w.clause?.includes('LIKE'))
         if (whereClause) {
           const q = (whereClause.params?.query || '').replace(/%/g, '').toLowerCase()
           if (!q || q.trim() === '') {
             // empty query gracefully returns all (simulates LIKE '%%')
-            return Array.from(professorStore.values())
+            return list
           }
-          return Array.from(professorStore.values()).filter((p: any) =>
+          return list.filter((p: any) =>
             (p.firstname || '').toLowerCase().includes(q) || (p.lastname || '').toLowerCase().includes(q)
           )
         }
-        return Array.from(professorStore.values())
+        return list
       }
       // TeachingAssignment getProfessorByCourseAndGrade
       if (eName === 'TeachingAssignmentEntity') {
@@ -1163,6 +1188,68 @@ describe('ProfessorService (unit, transactionalEntityManager InMemory)', () => {
     expect(stored.photo).toBeNull()
     // Response should map no photo
     expect(updateRes.data.photo).toBeUndefined()
+  })
+
+  // -------------------------------------------------------------
+  // 20. Scoping annuel : affectation tamponnée à l'année (jamais NULL)
+  // -------------------------------------------------------------
+  it('20. createProfessor tamponne teaching.schoolYear (payload explicite)', async () => {
+    const service = new ProfessorService()
+    const res: any = await service.createProfessor(baseProfessorData({
+      teaching: { schoolType: 'PRIMARY', classId: 1, schoolYear: '2026-2027' },
+    }))
+    expect(res.success).toBe(true)
+    const teachings = Array.from(teachingStore.values()).filter((t: any) => (t.professor?.id ?? t.professorId) === res.data.id)
+    expect(teachings.length).toBe(1)
+    expect(teachings[0].schoolYear).toBe('2026-2027')
+    expect(res.data.teaching[0].schoolYear).toBe('2026-2027')
+  })
+
+  it('21. getAllProfessors sans année = GLOBAL (annuaire) ; avec année = réaffectés STRICT', async () => {
+    const service = new ProfessorService()
+    const a: any = await service.createProfessor(baseProfessorData({
+      firstname: 'A', lastname: 'Annee2627', cni_number: 'cni-a',
+      teaching: { schoolType: 'PRIMARY', classId: 1, schoolYear: '2026-2027' },
+    }))
+    const b: any = await service.createProfessor(baseProfessorData({
+      firstname: 'B', lastname: 'Annee2526', cni_number: 'cni-b',
+      teaching: { schoolType: 'PRIMARY', classId: 2, schoolYear: '2025-2026' },
+    }))
+    expect(a.success).toBe(true)
+    expect(b.success).toBe(true)
+
+    const all: any = await service.getAllProfessors()
+    expect(all.success).toBe(true)
+    expect(all.data.map((p: any) => p.id).sort()).toEqual([a.data.id, b.data.id].sort())
+
+    const scoped27: any = await service.getAllProfessors('2026-2027')
+    expect(scoped27.success).toBe(true)
+    expect(scoped27.data.map((p: any) => p.id)).toEqual([a.data.id])
+
+    const scoped26: any = await service.getAllProfessors({ schoolYear: '2025-2026' })
+    expect(scoped26.success).toBe(true)
+    expect(scoped26.data.map((p: any) => p.id)).toEqual([b.data.id])
+  })
+
+  it('22. assignTeaching manuel tamponne l’année → prof compté sur la nouvelle année', async () => {
+    const service = new ProfessorService()
+    const created: any = await service.createProfessor(baseProfessorData({
+      cni_number: 'cni-assign',
+      teaching: { schoolType: 'PRIMARY', classId: 1, schoolYear: '2025-2026' },
+    }))
+    const pid = created.data.id
+    const before: any = await service.getAllProfessors('2026-2027')
+    expect(before.data.map((p: any) => p.id)).not.toContain(pid)
+
+    const { TEACHING_TYPE } = await import('#electron/command')
+    const assigned: any = await service.assignTeaching(pid, {
+      teachingType: TEACHING_TYPE.CLASS_TEACHER,
+      classId: 2,
+      schoolYear: '2026-2027',
+    } as any)
+    expect(assigned.success).toBe(true)
+    const after: any = await service.getAllProfessors('2026-2027')
+    expect(after.data.map((p: any) => p.id)).toContain(pid)
   })
 })
 

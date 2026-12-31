@@ -77,7 +77,14 @@ const mkYear = (over: Record<string, unknown> = {}) => ({
 
 const FIXTURE_YEARS = [
   mkYear({ id: 1, schoolYear: '2024-2025', isCurrent: false, status: 'active' }),
-  mkYear({ id: 2, schoolYear: '2025-2026', isCurrent: false, status: 'active' }),
+  // RÈGLE DATE : la 2025-2026 couvre today (test) pour rester "en cours" par date.
+  mkYear({
+    id: 2,
+    schoolYear: '2025-2026',
+    isCurrent: false,
+    status: 'active',
+    periodConfigurations: [{ name: 'Année', start: new Date('2025-09-01'), end: new Date('2026-12-31') }],
+  }),
 ];
 
 /** Cycle de vie simulé : avant reinitialize → DS vide (live pré-import) ; après → DS du zip. */
@@ -181,6 +188,9 @@ beforeEach(async () => {
   });
   vi.spyOn(svc as unknown as { invalidateSyncCursors: () => Promise<void> }, 'invalidateSyncCursors')
     .mockResolvedValue(undefined);
+  // Neutralise le rejeu auto des migrations post-swap (couvert par restoreAutoMigrate.spec.ts).
+  vi.spyOn(svc as unknown as { runPostReplaceMigrations: () => Promise<{ ran: string[]; backupPath: string }> }, 'runPostReplaceMigrations')
+    .mockResolvedValue({ ran: [], backupPath: '' });
   // Service pré-login créé AVANT l'import (comme au boot) + hook main.ts.
   (global as unknown as { yearRepartitionService: unknown }).yearRepartitionService = new YearRepartitionService();
   (global as unknown as { refreshServicesAfterDbReplace: unknown }).refreshServicesAfterDbReplace = () => {
@@ -206,6 +216,8 @@ describe('import bout-en-bout : fixture avec années → getAll/getCurrent pré-
 
     // Import réel (VRAI replaceDbAndUploads : swap fichier + destroy + reinitialize).
     const stagingDb = await seedStaging();
+    // Snapshot AVANT import : confirmImport nettoie staging/validate-*/ (workDir rm) après succès.
+    const stagingBytes = await fsp.readFile(stagingDb);
     const res = await svc.confirmImport(stagingDb, true, {
       acknowledgeMissingUploads: true,
       acknowledgeDowngrade: true,
@@ -216,7 +228,6 @@ describe('import bout-en-bout : fixture avec années → getAll/getCurrent pré-
 
     // Le fichier actif sur disque est celui du zip (copie réelle vérifiée).
     const liveBytes = await fsp.readFile(path.join(tmpRoot, 'database.db'));
-    const stagingBytes = await fsp.readFile(stagingDb);
     expect(liveBytes.equals(stagingBytes)).toBe(true);
 
     // L'instance créée AVANT l'import (boot) voit aussi les années : les
@@ -232,7 +243,7 @@ describe('import bout-en-bout : fixture avec années → getAll/getCurrent pré-
     expect(after.success).toBe(true);
     expect((after.data ?? []).map((y) => y.schoolYear).sort()).toEqual(['2024-2025', '2025-2026']);
 
-    // …et la plus récente OUVERTE est devenue courante.
+    // …et l'année couvrant today par date est courante (RÈGLE DATE, lecture pure).
     const current = await g.getCurrentYearRepartition();
     expect(current.success).toBe(true);
     expect(current.data).not.toBeNull();

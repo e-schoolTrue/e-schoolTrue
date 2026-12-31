@@ -53,6 +53,10 @@ export const KNOWN_MIGRATIONS: ReadonlyArray<{ timestamp: number; name: string }
   { timestamp: 1770000000000, name: "DriftCatchup3177000000000" },
   { timestamp: 1780000000000, name: "ThreeLevels1780000000000" },
   { timestamp: 1790000000000, name: "ParentTable1790000000000" },
+  { timestamp: 1800000000000, name: "ImputationOrder1800000000000" },
+  { timestamp: 1810000000000, name: "PaymentConfigsDedupe1810000000000" },
+  { timestamp: 1820000000000, name: "TeachingAssignmentSchoolYear1820000000000" },
+  { timestamp: 1830000000000, name: "AuditLogRetention1830000000000" },
 ];
 const MIGRATION_TIMEOUT_MS = 60_000;
 const VACUUM_MAX_ATTEMPTS = 3;
@@ -225,17 +229,157 @@ async function postVerify(ds: DataSource): Promise<void> {
     throw new Error(`POST_VERIFY_FAILED: user.role manquante (migrations 176/177 non jouées ?)`);
   }
   // Option B Table Parent (migration 179) : foyer + FK élève.
+  // Ordre d'imputation persistant (migration 180) : colonne payments + table configs.
+  const payCols180 = (await ds.query(`PRAGMA table_info("payments")`)) as Array<{ name?: string }>;
+  const payNames180 = new Set((payCols180 ?? []).map((c) => String(c?.name ?? "")));
+  if (!payNames180.has("imputation_order")) {
+    throw new Error(`POST_VERIFY_FAILED: payments.imputation_order manquante (migration 180 non jouée ?)`);
+  }
+  const customTables = (await ds.query(
+    `SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'custom_payment_configs'`
+  )) as unknown[];
+  if (!Array.isArray(customTables) || customTables.length === 0) {
+    throw new Error(`POST_VERIFY_FAILED: table custom_payment_configs manquante (migration 180 non jouée ?)`);
+  }
   const studentCols = (await ds.query(`PRAGMA table_info("T_student")`)) as Array<{ name?: string }>;
   const studentNames = new Set((studentCols ?? []).map((c) => String(c?.name ?? "")));
   if (!studentNames.has("parentId")) {
     throw new Error(`POST_VERIFY_FAILED: T_student.parentId manquante (migration 179 non jouée ?)`);
   }
+  // Ordre d'affichage/imputation (migration 180) : positions tranch_config/fee_items.
+  // Sans ceci, le clone 2025-2026 → 2026-2027 échoue en "no such column:
+  // PaymentAnnualConfigEntity__...tranches.position" alors que postVerify passait.
+  const tranchCols = (await ds.query(`PRAGMA table_info("tranch_config")`)) as Array<{ name?: string }>;
+  const tranchNames = new Set((tranchCols ?? []).map((c) => String(c?.name ?? "")));
+  if (!tranchNames.has("position")) {
+    throw new Error(`POST_VERIFY_FAILED: tranch_config.position manquante (migration 180 non jouée ?)`);
+  }
+  const feeCols = (await ds.query(`PRAGMA table_info("fee_items")`)) as Array<{ name?: string }>;
+  const feeNames = new Set((feeCols ?? []).map((c) => String(c?.name ?? "")));
+  if (!feeNames.has("position")) {
+    throw new Error(`POST_VERIFY_FAILED: fee_items.position manquante (migration 180 non jouée ?)`);
+  }
+  // Scoping annuel des affectations (migration 182) : teaching_assignment.schoolYear.
+  // Sans ceci, les lectures/ suppressions filtrées par année retombent en
+  // "Lecture TeachingAssignmentEntity impossible (schéma partiel)".
+  const teachingCols = (await ds.query(`PRAGMA table_info("teaching_assignment")`)) as Array<{ name?: string }>;
+  const teachingNames = new Set((teachingCols ?? []).map((c) => String(c?.name ?? "")));
+  if (!teachingNames.has("schoolYear")) {
+    throw new Error(`POST_VERIFY_FAILED: teaching_assignment.schoolYear manquante (migration 182 non jouée ?)`);
+  }
+}
+
+/**
+ * Exigences schéma du clone configs-only (yearService.cloneYearConfigs).
+ * Sous-ensemble strict de postVerify, réutilisé en pré-vol AVANT toute écriture
+ * pour refuser proprement au lieu de cloner partiel via fallback legacy.
+ * Retourne la liste des manques actionnables (vide = prêt). Best-effort :
+ * si la sonde est impossible (mocks sans query en tests), retourne [].
+ */
+export async function getCloneSchemaGaps(ds: Pick<DataSource, "query">): Promise<string[]> {
+  const gaps: string[] = [];
+  try {
+    if (!ds || typeof (ds as { query?: unknown }).query !== "function") return [];
+    const q = (sql: string, params?: unknown[]) =>
+      (ds as DataSource).query(sql, (params ?? []) as never[]);
+    const colsOf = async (table: string): Promise<Set<string> | null> => {
+      try {
+        const rows = (await q(`PRAGMA table_info("${table}")`)) as Array<{ name?: string }>;
+        if (!Array.isArray(rows) || rows.length === 0) return null;
+        return new Set(rows.map((c) => String(c?.name ?? "")));
+      } catch {
+        return null;
+      }
+    };
+    const tableExists = async (table: string): Promise<boolean | null> => {
+      try {
+        const rows = (await q(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+          [table]
+        )) as unknown[];
+        return Array.isArray(rows) && rows.length > 0;
+      } catch {
+        return null;
+      }
+    };
+    const needCol = async (table: string, col: string, migration: string) => {
+      const cols = await colsOf(table);
+      if (cols === null) return; // sonde impossible → ne pas bloquer (mocks/tests)
+      if (!cols.has(col)) gaps.push(`${table}.${col} manquante (${migration})`);
+    };
+    await needCol("payment_configs", "schoolYear", "migration 177");
+    await needCol("payment_annual_config", "schoolYear", "migration 177");
+    await needCol("tranch_config", "position", "migration 180");
+    await needCol("fee_items", "position", "migration 180");
+    await needCol("fee_items", "schoolYear", "migration 177");
+    await needCol("grading_config", "schoolYear", "migration 177");
+    const customExists = await tableExists("custom_payment_configs");
+    if (customExists === false) gaps.push(`table custom_payment_configs manquante (migration 180)`);
+  } catch {
+    return [];
+  }
+  return gaps;
 }
 
 export interface SafeMigrationResult {
   ran: string[];
   backupPath: string;
   baselineMarked: boolean;
+}
+
+/**
+ * Numéro de migration logique (170…183) dérivé du timestamp (1800000000000 → 180).
+ * Sert à comparer les gaps détectés au niveau de code embarqué dans ce binaire.
+ */
+function migrationNumberOfTimestamp(ts: number): number {
+  return Math.floor(Number(ts) / 1e10);
+}
+
+/**
+ * Bonus stale-binary : vrai quand les gaps exigent des migrations PLUS RÉCENTES
+ * que tout ce que ce binaire connaît (KNOWN_MIGRATIONS incomplet — binaire plus
+ * ancien que les migrations requises). Dans ce cas aucun redémarrage ne peut
+ * aider : seul une mise à jour de l'application apporte le code manquant.
+ * Parsing best-effort des "(migration NNN)" produits par getCloneSchemaGaps,
+ * sous les 2 formes : courte 3 chiffres (migration 180) et timestamp complet
+ * (migration 1800000000000 → 180). Regex ancrée \b…\b pour ne jamais matcher
+ * un fragment de timestamp (ex. "1800" dans "1800000000000") ; seuls les
+ * numéros 3 chiffres 100–999 sont retenus. Sans numéro exploitable → false
+ * (jamais de faux "mettez à jour" sur un doute).
+ */
+export function isStaleBinaryForGaps(gaps: readonly string[]): boolean {
+  try {
+    const needed: number[] = [];
+    for (const g of gaps ?? []) {
+      const m = /\bmigration\s+(\d+)\b/i.exec(String(g ?? ""));
+      if (!m) continue;
+      const rawStr = m[1];
+      const raw = Number(rawStr);
+      if (!Number.isFinite(raw)) continue;
+      const n = rawStr.length >= 10 ? migrationNumberOfTimestamp(raw) : raw;
+      if (n >= 100 && n <= 999) needed.push(n);
+    }
+    if (needed.length === 0) return false;
+    const knownMax = Math.max(...KNOWN_MIGRATIONS.map((m) => migrationNumberOfTimestamp(m.timestamp)));
+    return needed.some((n) => n > knownMax);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Message SCHEMA_INCOMPLETE unifié (pré-vol clone + aperçu) : liste les manques
+ * actionnables, puis oriente explicitement — "mettez à jour l'application" si le
+ * binaire est antérieur aux migrations requises, sinon application automatique
+ * des migrations pendantes (rejouées après chaque restore/import et à chaque
+ * démarrage, sans redémarrage manuel).
+ */
+export function cloneSchemaIncompleteMessage(gaps: readonly string[]): string {
+  const list = [...(gaps ?? [])].join("; ");
+  if (isStaleBinaryForGaps(gaps)) {
+    return `Clone refusé — schéma incomplet (${list}) : mettez à jour l'application (ce binaire est antérieur aux migrations requises). Aucune donnée clonée, aucun fallback legacy appliqué.`;
+  }
+  return `Clone refusé — schéma incomplet (${list}) : les migrations pendantes s'appliquent automatiquement (rejouées après chaque restore/import et à chaque démarrage, backup pré-migration conservé à côté de database.db). Aucune donnée clonée, aucun fallback legacy appliqué.`;
 }
 
 async function restoreFromBackup(ds: DataSource, dbPath: string, backupPath: string): Promise<void> {
@@ -294,11 +438,23 @@ export async function runMigrationsSafely(
     await postVerify(ds);
     return { ran: names, backupPath: "", baselineMarked };
   }
-  const backupPath = await vacuumIntoBackup(ds, dbPath);
-  // SEV-2.1 : prune symétrique au pre-boot (keep=5) contre l'accumulation.
-  prunePreMigrationBackups(dbPath, 5);
-  console.log(`[migration-runner] Backup pré-migration : ${logName(backupPath)}`);
+  // Backup préalable BEST-EFFORT + log : un VACUUM INTO qui échoue (verrou,
+  // disque plein) ne doit jamais bloquer les migrations — on logue et on
+  // poursuit sans backup (restore auto désactivé, backup conservé si présent).
+  let backupPath = "";
   try {
+    backupPath = await vacuumIntoBackup(ds, dbPath);
+    // SEV-2.1 : prune symétrique au pre-boot (keep=5) contre l'accumulation.
+    prunePreMigrationBackups(dbPath, 5);
+    console.log(`[migration-runner] Backup pré-migration : ${logName(backupPath)}`);
+  } catch (e) {
+    console.warn(`[migration-runner] Backup pré-migration impossible (best-effort, poursuite sans backup) : ${(e as Error)?.message ?? e}`);
+    backupPath = "";
+  }
+  try {
+    // Ordre garanti : ensureBaseline (legacy) PUIS runMigrations TypeORM qui
+    // joue les migrations DANS L'ORDRE du tableau data-source.ts (170→183).
+    // Aucun skip silencieux : chaque migration jouée est loggée nommément.
     const baselineMarked = await ensureBaseline(ds);
     const ran = await withTimeout(
       ds.runMigrations({ transaction: "each" }),
@@ -306,10 +462,14 @@ export async function runMigrationsSafely(
       "runMigrations"
     );
     const names = ran.map((m) => m.name);
-    console.log(`[migration-runner] Migrations jouées : ${names.length ? names.join(", ") : "(aucune — à jour)"}`);
+    console.log(`[migration-runner] Migrations jouées (ordre 170→183) : ${names.length ? names.join(", ") : "(aucune — à jour)"}`);
     await postVerify(ds);
     return { ran: names, backupPath, baselineMarked };
   } catch (e) {
+    if (!backupPath) {
+      console.error("[migration-runner] Échec migrations SANS backup préalable (rien à restaurer) :", (e as Error)?.message ?? e);
+      throw e;
+    }
     console.error("[migration-runner] Échec migrations — restore auto depuis backup:", (e as Error)?.message ?? e);
     try {
       await restoreFromBackup(ds, dbPath, backupPath);

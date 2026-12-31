@@ -51,6 +51,8 @@ export interface IPaymentConfigData {
     allowScholarship: boolean;
     scholarshipPercentages: number[];
     scholarshipCriteria: string;
+    schoolYear?: string;
+    overwrite?: boolean;
 }
 
 export interface IProfessorPaymentData {

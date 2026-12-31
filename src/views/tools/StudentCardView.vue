@@ -155,6 +155,8 @@ import ColorSchemeSelector from '@/components/cardStudent/ColorSchemeSelector.vu
 import { DEFAULT_COLOR_SCHEME } from '@/constants/colorSchemes';
 import type { ColorScheme, Student, SchoolInfo } from '@/types';
 import { Loader } from '@/components/util/AppLoader'; // Assurez-vous que ce chemin est correct
+import { useYearStore } from '@/stores/yearStore';
+import { matchesSchoolYearValue } from '@/utils/schoolYear';
 
 import html2canvas from 'html2canvas';
 
@@ -427,14 +429,17 @@ const handleExportPDF = async () => {
 };
 
 
-// Initialisation
+// Initialisation — `student:all` scopé année du menu (serveur fait foi, repli legacy-aware).
 const loadData = async () => {
   try {
     loading.value = true; // Loader de table pour le chargement initial
+    let schoolYear: string | undefined;
+    try { schoolYear = useYearStore().currentSchoolYear || undefined; } catch { schoolYear = undefined; }
+    const studentArg = schoolYear ? { page: 1, pageSize: 5000, filters: { schoolYear } } : undefined;
     const [schoolResult, gradesResult, studentsResult] = await Promise.all([
       window.ipcRenderer.invoke('school:get'),
       window.ipcRenderer.invoke('grade:all'),
-      window.ipcRenderer.invoke('student:all')
+      window.ipcRenderer.invoke('student:all', studentArg)
     ]);
 
     if (schoolResult.success && schoolResult.data) {
@@ -455,7 +460,10 @@ const loadData = async () => {
     // P0 FIX: tolerant - studentsResult may be array or {students,total}
     if (studentsResult.success !== false && studentsResult.data !== undefined) {
       const rawStudents: Student[] = Array.isArray(studentsResult.data) ? studentsResult.data : (studentsResult.data.students ?? []);
-      students.value = await Promise.all(rawStudents.map(async (student: Student) => {
+      const scoped = schoolYear
+        ? rawStudents.filter((s) => matchesSchoolYearValue((s as { schoolYear?: string }).schoolYear, schoolYear as string))
+        : rawStudents;
+      students.value = await Promise.all(scoped.map(async (student: Student) => {
         const processedStudent = { ...student };
         if (student.photo?.id) {
           const photoResult = await window.ipcRenderer.invoke('getStudentPhoto', student.photo.id);

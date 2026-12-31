@@ -182,7 +182,7 @@
         :loading="loading"
         @click="handleSubmit"
       >
-        Enregistrer le paiement
+        {{ props.payment?.id ? 'Modifier le paiement' : 'Enregistrer le paiement' }}
       </el-button>
     </template>
   </el-dialog>
@@ -216,6 +216,7 @@ interface Props {
   visible: boolean;
   student: Student | null;
   config: PaymentConfig | null;
+  payment?: IPaymentData | null;
 }
 
 const props = defineProps<Props>();
@@ -251,10 +252,24 @@ const initialFormState = (): PaymentForm => ({
 
 const form = ref<PaymentForm>(initialFormState());
 
+const editAdjustedRemaining = computed(() => {
+  const base = remainingAmount.value;
+  const oldAmount = Number(props.payment?.amount ?? 0) || 0;
+  return props.payment ? base + oldAmount : base;
+});
+
 const rules: FormRules = {
   amount: [
     { required: true, message: 'Veuillez saisir un montant', trigger: 'blur' },
-    { type: 'number', min: 0.01, message: 'Le montant doit être supérieur à 0', trigger: 'blur' }
+    { type: 'number', min: 0.01, message: 'Le montant doit être supérieur à 0', trigger: 'blur' },
+    { validator: (_rule, value, callback) => {
+        const limite = editAdjustedRemaining.value;
+        if (typeof value === 'number' && value > limite) {
+          callback(new Error(`Dépassement refusé : reste ${limite}`));
+        } else {
+          callback();
+        }
+      }, trigger: 'blur' }
   ],
   type: [
     { required: true, message: 'Veuillez sélectionner un type', trigger: 'change' }
@@ -292,7 +307,8 @@ interface PaymentDataToSend {
 }
 
 const dialogTitle = computed(() => {
-  return `Nouveau paiement - ${props.student?.firstname} ${props.student?.lastname}`;
+  const who = `${props.student?.firstname ?? ''} ${props.student?.lastname ?? ''}`.trim();
+  return props.payment ? `Modifier le paiement - ${who}` : `Nouveau paiement - ${who}`;
 });
 
 const totalPaid = ref(0);
@@ -331,17 +347,26 @@ watch(
 );
 
 const totalAmountDue = computed(() => {
-  if (!props.config) return 0;
-  let total = Number(props.config.annualAmount) || 0;
-  if (props.student?.isNew) {
-    total += Number(props.config.inscriptionFee) || 0;
-  } else {
-    total += Number(props.config.reInscriptionFee) || 0;
+  if (props.config) {
+    let total = Number(props.config.annualAmount) || 0;
+    if (props.student?.isNew) {
+      total += Number(props.config.inscriptionFee) || 0;
+    } else {
+      total += Number(props.config.reInscriptionFee) || 0;
+    }
+    return total;
   }
-  return total;
+  // Édition sans config (PaymentHistory/StudentPaymentView : :config=null) : le total vient
+  // du backend (payment:getByStudent → totalDue), jamais 0 par défaut silencieux.
+  if (typeof serverTotalDue.value === 'number') return serverTotalDue.value;
+  return 0;
 });
 
 const remainingAmount = computed(() => {
+  // Sans config : solde backend direct (même source que PaymentForm.loadRemaining).
+  if (!props.config && typeof serverTotalRemaining.value === 'number') {
+    return Math.max(0, serverTotalRemaining.value);
+  }
   const adjustedTotal = getAdjustedTotalAmountDue();
   return Math.max(0, adjustedTotal - totalPaid.value);
 });
@@ -372,10 +397,18 @@ const getAdjustedAmountForCurrentPayment = () => {
 
 const handleSubmit = async () => {
   if (!formRef.value) return;
-  
+
   try {
     const isValid = await formRef.value.validate();
     if (!isValid) return;
+
+    // GARDE ANTI-DEPASSEMENT UX (identique backend OVERPAYMENT) : jamais au-delà du reste.
+    // En édition, la limite réintègre l'ancien montant (déjà compté dans totalPaid).
+    const limite = editAdjustedRemaining.value;
+    if (form.value.amount > limite) {
+      ElMessage.error(`Dépassement refusé : reste ${limite}`);
+      return;
+    }
 
     loading.value = true;
 
@@ -418,16 +451,20 @@ const handleSubmit = async () => {
     }
 
     // Clé générée UNE fois : le rejeu sur verrouillage réutilise le même objet.
-    const payloadWithKey = { ...paymentDataToSend, idempotencyKey: uuidv4() };
+    // Modifier/Annuler UI : create vs update selon props.payment (copie ProfessorPaymentDialog.vue:345).
+    const channel = props.payment?.id ? 'payment:update' : 'payment:create';
+    const payloadWithKey = props.payment?.id
+      ? { ...paymentDataToSend, id: props.payment.id, idempotencyKey: uuidv4() }
+      : { ...paymentDataToSend, idempotencyKey: uuidv4() };
     try {
-      await strictInvoke('payment:create', payloadWithKey);
+      await strictInvoke(channel, payloadWithKey);
     } catch (ipcErr) {
       if (!isAccountingLockError(ipcErr)) throw ipcErr;
       await ensureUnlock({ force: true, fresh: true });
-      await strictInvoke('payment:create', payloadWithKey);
+      await strictInvoke(channel, payloadWithKey);
     }
 
-    ElMessage.success('Paiement enregistré avec succès');
+    ElMessage.success(props.payment?.id ? 'Paiement modifié avec succès' : 'Paiement enregistré avec succès');
     emit('payment-added');
     handleClose();
   } catch (error: any) {
@@ -472,8 +509,19 @@ const handleClose = () => {
 };
 
 const getMaxAmountToPay = computed(() => {
-  return remainingAmount.value;
+  // Garde :max existant conservé ; en édition la limite réintègre l'ancien montant.
+  return editAdjustedRemaining.value;
 });
+
+// MODIFIER UI : pré-remplissage depuis props.payment (watch).
+watch(
+  () => props.payment,
+  (p) => {
+    if (!p) return;
+    applyPaymentToForm(p);
+  },
+  { immediate: true },
+);
 
 const handleScholarshipSwitchChange = (isActive: boolean) => {
   
@@ -500,30 +548,64 @@ const recalculateMaxAmount = () => {
 const { currency } = useCurrency();
 
 const studentScholarshipPercentageFromLoad = ref<number | null>(null);
+// Soldes backend (source unique quand :config=null, comme PaymentForm.loadRemaining).
+const serverTotalRemaining = ref<number | null>(null);
+const serverTotalDue = ref<number | null>(null);
+
+/** Pré-remplit le formulaire depuis props.payment (édition). Extrait pour réutilisation
+ * après loadPaymentData (qui reset le form) et dans le watcher. */
+function applyPaymentToForm(p: unknown): void {
+  if (!p) return;
+  form.value.amount = Number((p as IPaymentData).amount ?? 0) || 0;
+  const rawType = (p as IPaymentData).paymentType;
+  if (typeof rawType === 'string' && rawType) form.value.type = rawType;
+  const rawMethod = (p as IPaymentData).paymentMethod;
+  if (typeof rawMethod === 'string' && rawMethod) form.value.paymentMethod = rawMethod;
+  form.value.comment = String((p as IPaymentData).comment ?? '');
+  const ref = String((p as { reference?: unknown }).reference ?? '');
+  if (ref) form.value.reference = ref;
+}
 
 const loadPaymentData = async () => {
   loading.value = true;
   totalPaid.value = 0;
+  serverTotalRemaining.value = null;
+  serverTotalDue.value = null;
   studentScholarshipPercentageFromLoad.value = null;
   resetForm();
 
   try {
     if (!props.student?.id) return;
     
+    // Scopé année du menu (`payment:getByStudent` accepte { studentId, schoolYear }).
+    let sy: string | undefined;
+    try { sy = useYearStore().currentSchoolYear || undefined; } catch { sy = undefined; }
+    const arg = sy ? { studentId: props.student.id, schoolYear: sy } : props.student.id;
     const data: StudentPaymentData | null =
-      await strictInvoke<StudentPaymentData | null>('payment:getByStudent', props.student.id);
+      await strictInvoke<StudentPaymentData | null>('payment:getByStudent', arg);
 
     if (data) {
       const payments = Array.isArray(data.payments) ? data.payments : [];
       totalPaid.value = payments.reduce((sum: number, payment: IPaymentData) => {
         return sum + (Number(payment.amount) || 0);
       }, 0);
+      // Totaux backend — utilisés tels quels quand :config=null (édition depuis historique).
+      const tr = Number((data as unknown as Record<string, unknown>)?.totalRemaining);
+      if (Number.isFinite(tr)) serverTotalRemaining.value = Math.max(0, tr);
+      const td = Number((data as unknown as Record<string, unknown>)?.totalDue);
+      if (Number.isFinite(td)) serverTotalDue.value = Math.max(0, td);
+      // Repli : totalPaid backend si la liste est vide mais le total est connu.
+      const tp = Number((data as unknown as Record<string, unknown>)?.totalPaid);
+      if (!payments.length && Number.isFinite(tp)) totalPaid.value = Math.max(0, tp);
       
       if (props.config?.allowScholarship && Number(data.scholarshipPercentage ?? 0) > 0) {
         studentScholarshipPercentageFromLoad.value = data.scholarshipPercentage;
         form.value.hasScholarship = true;
         form.value.scholarshipPercentage = data.scholarshipPercentage;
       }
+      // loadPaymentData reset le form : ré-applique l'édition en cours (sinon solde rechargé
+      // écrase montant/type/mode pré-remplis).
+      if (props.payment) applyPaymentToForm(props.payment);
     } else {
       console.warn('Impossible de charger les données de paiement: réponse vide')
     }
@@ -542,6 +624,19 @@ watch(() => props.visible, (newValue) => {
     resetForm();
   }
 }, { immediate: true });
+
+// Recharge le solde au changement d'élève (dialogue réutilisé PaymentHistory/StudentPaymentView).
+watch(() => props.student?.id, (newId, oldId) => {
+  if (newId && newId !== oldId && props.visible) {
+    loadPaymentData();
+  }
+});
+
+watch(() => props.payment?.id, (newId, oldId) => {
+  if (newId && newId !== oldId && props.visible && props.student) {
+    loadPaymentData();
+  }
+});
 
 watch(() => props.config?.annualAmount, () => {
     recalculateMaxAmount();

@@ -115,6 +115,9 @@ export interface IPaymentServiceResponse {
 }
 
 export interface PaymentConfig {
+  /** Id DB préservé par buildPaymentConfigList — requis pour l'édition en place
+   *  (backend isOwnTarget, jamais ALREADY_CONFIGURED sur sa propre ligne). */
+  id?: number;
   classId: string;
   className: string;
   annualAmount: number;
@@ -123,9 +126,12 @@ export interface PaymentConfig {
   allowScholarship: boolean;
   scholarshipPercentages?: number[];
   scholarshipCriteria?: string;
+  /** Année canonique de la ligne (préservée par buildPaymentConfigList). */
+  schoolYear?: string;
 }
 
 export interface PaymentConfigCreateInput {
+  id?: number;
   classId: string;
   annualAmount: number;
   inscriptionFee: number;
@@ -133,10 +139,12 @@ export interface PaymentConfigCreateInput {
   allowScholarship: boolean;
   scholarshipPercentages?: number[];
   scholarshipCriteria?: string;
+  schoolYear?: string;
+  overwrite?: boolean;
 }
 
 export interface PaymentConfigUpdateInput extends PaymentConfigCreateInput {
-  id: string;
+  id: number;
 }
 
 export interface PaymentConfigResponse {
@@ -144,6 +152,22 @@ export interface PaymentConfigResponse {
   data: PaymentConfig | null;
   message: string;
   error: string | null;
+}
+
+/** Contrat IPC `payment:copyConfigWithoutPrices` — copie TOUT par défaut.
+ * - `resetPrices?` : opt-in explicite (défaut false → prix conservés).
+ * - `copyTranches?` / `copyFeeItems?` : tranches/échéancier + rubriques (défaut true).
+ * - `copyCustom?` : config personnalisée/échéancier (défaut true, ignoré par vieux backend).
+ * Champs inconnus ignorés par les vieux backends (compat avant/après). */
+export interface PaymentCopyConfigInput {
+  sourceClassId: string;
+  targetClassIds: string[];
+  overwrite?: boolean;
+  copyTranches?: boolean;
+  copyFeeItems?: boolean;
+  resetPrices?: boolean;
+  copyCustom?: boolean;
+  schoolYear?: string;
 }
 
 export interface StudentPaymentData {
@@ -191,6 +215,20 @@ export interface PaymentSchedule {
   description?: string;
 }
 
+/** Priorité d'imputation inscription → scolarité → tranches (stockée en monthlyConfig). */
+export type PaymentImputationPriority =
+  | 'inscription_tuition_tranches'
+  | 'tuition_inscription_tranches'
+  | 'inscription_tranches_tuition';
+
+export const DEFAULT_IMPUTATION_PRIORITY: PaymentImputationPriority = 'inscription_tuition_tranches';
+
+export const IMPUTATION_PRIORITY_OPTIONS: ReadonlyArray<{ value: PaymentImputationPriority; label: string }> = [
+  { value: 'inscription_tuition_tranches', label: 'Inscription → Scolarité → Tranches' },
+  { value: 'tuition_inscription_tranches', label: 'Scolarité → Inscription → Tranches' },
+  { value: 'inscription_tranches_tuition', label: 'Inscription → Tranches → Scolarité' },
+] as const;
+
 export interface CustomPaymentConfig {
   id?: number;
   gradeId: number;
@@ -205,6 +243,8 @@ export interface CustomPaymentConfig {
     excludedMonths?: number[]; // Mois exclus (vacances, etc.)
     /** Ordre d'imputation des paiements, reflété sur le reçu. Défaut FIRST_FIRST. */
     paymentImputationOrder?: 'FIRST_FIRST' | 'LAST_FIRST' | 'LAST2_THEN_FIRST' | 'LAST3_THEN_FIRST';
+    /** Priorité d'imputation inscription → scolarité → tranches. Défaut inscription_tuition_tranches. */
+    paymentPriority?: PaymentImputationPriority;
   };
   
   // Pour les tranches
@@ -215,6 +255,8 @@ export interface CustomPaymentConfig {
       percentage: number;
       dueMonth: number;
       amount?: number;
+      /** Ordre persistant (position dans le tableau). */
+      order?: number;
     }[];
   };
   

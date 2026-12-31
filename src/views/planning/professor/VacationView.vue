@@ -165,6 +165,11 @@
 import { ref, computed, onMounted, onUnmounted } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import { Icon } from '@iconify/vue';
+import { useYearStore } from '@/stores/yearStore';
+
+function scopedYear(): string | undefined {
+  try { return useYearStore().currentSchoolYear || undefined; } catch { return undefined; }
+}
 
 interface Professor {
   id: number;
@@ -257,13 +262,14 @@ const saveVacation = async () => {
   }
 };
 
-// Modifier loadVacations pour mieux gérer les erreurs
+// Modifier loadVacations pour mieux gérer les erreurs — scopé année (aligné version student).
 const loadVacations = async () => {
   if (loading.value) return;
-  
+
   loading.value = true;
   try {
-    const result = await window.ipcRenderer.invoke('vacation:getByProfessor');
+    const sy = scopedYear();
+    const result = await window.ipcRenderer.invoke('vacation:getByProfessor', sy ? { schoolYear: sy } : undefined);
 
     if (result.success && Array.isArray(result.data)) {
       vacations.value = result.data.filter((v: { professor: any; }) => v && v.professor);
@@ -325,10 +331,11 @@ const filteredVacations = computed(() => {
   return filtered;
 });
 
-// Méthodes
+// Méthodes — scopées année courante.
 const loadProfessors = async () => {
   try {
-    const result = await window.ipcRenderer.invoke('professor:all');
+    const sy = scopedYear();
+    const result = await window.ipcRenderer.invoke('professor:all', sy ? { schoolYear: sy } : undefined);
     if (result.success) {
       professors.value = result.data;
     }

@@ -599,6 +599,9 @@ onMounted(loadUsers)
   margin: 0 auto;
   width: 100%;
   box-sizing: border-box;
+  /* FIX GLOBAL SCROLL : page scrollable (hauteur viewport - header). */
+  height: calc(100vh - 70px);
+  overflow-y: auto;
 }
 
 .view-header {

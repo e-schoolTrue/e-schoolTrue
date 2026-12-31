@@ -9,6 +9,8 @@ import { ElMessage } from 'element-plus';
 import type { IStudentDetails, IStudentFile } from '@/types/student';
 import type { IFilterCriteria } from '@/types/shared';
 import { Icon } from '@iconify/vue';
+import { useYearStore } from '@/stores/yearStore';
+import { matchesSchoolYearValue } from '@/utils/schoolYear';
 
 // Interface pour student-table
 interface StudentTableItem {
@@ -53,8 +55,19 @@ const isEditActive = ref(false);
 const previewDialogVisible = ref(false);
 const loading = ref(false);
 
+// Année du menu (badge readonly) : le serveur fait foi via `schoolYearMatchValues`,
+// le client ne refiltre strictement jamais (legacy-aware uniquement en repli).
+const yearStore = useYearStore();
+const scopedSchoolYear = () => yearStore.currentSchoolYear || undefined;
+
 onMounted(async () => {
-  await loadStudents();
+  try {
+    if (!yearStore.initialized) await yearStore.init();
+    else if (!yearStore.currentSchoolYear) await yearStore.fetchCurrent().catch(() => null);
+  } catch {
+    /* fail-open : le serveur tranche */
+  }
+  await loadStudents({ schoolYear: scopedSchoolYear() });
 });
 
 const loadStudents = async (serverFilters?: {
@@ -133,8 +146,9 @@ const loadStudents = async (serverFilters?: {
 };
 
 const resetFilter = () => {
-  filteredStudents.value = students.value;
-  filterCriteria.value = {};
+  // Verrou : l'année du menu est conservée, re-load scopé (jamais de retour global).
+  filterCriteria.value = { schoolYear: scopedSchoolYear() };
+  void loadStudents({ schoolYear: scopedSchoolYear() });
 };
 
 const filterCriteria = ref<IFilterCriteria>({});
@@ -233,7 +247,7 @@ const handleDeleteStudent = async (studentId: number) => {
     const result = await window.ipcRenderer.invoke("delete-student", studentId);
     if (result.success) {
       ElMessage.success("L'étudiant a été supprimé avec succès");
-      await loadStudents();
+      await loadStudents({ schoolYear: scopedSchoolYear() });
     } else {
       ElMessage.error({
         message: `Échec de la suppression de l'étudiant : ${result.message}`,
@@ -257,13 +271,16 @@ const handleFilter = async (filterCriteria: {
   studentFullName?: string;
 }) => {
 
-  // Filtre serveur d'abord (grade + nom + année), repli client ensuite
-  // car le backend peut ignorer `schoolYear`.
+  // Filtre serveur d'abord (grade + nom + année) — le serveur fait foi
+  // via `schoolYearMatchValues` (canon + civil legacy). Le repli client
+  // reste legacy-aware (jamais d'égalité stricte).
+  // L'année effective est toujours celle du menu si le filtre n'en porte pas.
+  const effectiveYear = filterCriteria.schoolYear || scopedSchoolYear();
   try {
     await loadStudents({
       studentFullName: filterCriteria.studentFullName,
       grade: filterCriteria.classId,
-      schoolYear: filterCriteria.schoolYear,
+      schoolYear: effectiveYear,
     });
   } catch {
     /* repli client seul */
@@ -285,8 +302,9 @@ const handleFilter = async (filterCriteria: {
       
       const gradeMatch = student.gradeId === Number(filterCriteria.classId);
       
-      const yearMatch = filterCriteria.schoolYear
-        ? student.schoolYear === filterCriteria.schoolYear
+      // Legacy-aware : '2026' matche '2026-2027', vide conservé.
+      const yearMatch = effectiveYear
+        ? matchesSchoolYearValue(student.schoolYear, effectiveYear)
         : true;
 
       const match = nameMatch && gradeMatch && yearMatch;
@@ -306,8 +324,8 @@ const handleFilter = async (filterCriteria: {
           })()
         : true;
       
-      const yearMatch = filterCriteria.schoolYear
-        ? student.schoolYear === filterCriteria.schoolYear
+      const yearMatch = effectiveYear
+        ? matchesSchoolYearValue(student.schoolYear, effectiveYear)
         : true;
 
       return nameMatch && yearMatch;
@@ -498,6 +516,19 @@ const proceedWithPrint = () => {
       @filter="handleFilter"
       @reset="resetFilter"
     />
+    <!-- Empty-state 100% manuel : année cible vide (ex. 2026-2027) → aucun
+         auto-report, l'utilisateur passe explicitement par Réinscription. -->
+    <el-empty
+      v-if="!loading && filteredStudents.length === 0"
+      description="Aucun élève inscrit — passez par Réinscription"
+    >
+      <template #extra>
+        <div class="empty-year">Année {{ yearStore.currentSchoolYear || 'courante' }} : aucune création automatique.</div>
+        <el-button type="primary" @click="router.push('/student/re-enrollment')">
+          Aller à Réinscription
+        </el-button>
+      </template>
+    </el-empty>
     <student-table 
       :students="filteredStudents"
       @detail="handleDetail" 
@@ -593,5 +624,10 @@ const proceedWithPrint = () => {
   right: 30px;
   z-index: 100;
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
+}
+.empty-year {
+  font-size: 13px;
+  color: #909399;
+  margin-bottom: 12px;
 }
 </style>

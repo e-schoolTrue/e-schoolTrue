@@ -68,6 +68,11 @@
 import { ref, reactive, computed, onMounted } from 'vue'
 import { Calendar } from '@element-plus/icons-vue'
 import { generateSlots, normSlot } from '@/composables/useScheduleSlots'
+import { useYearStore } from '@/stores/yearStore'
+
+function scopedYear(): string | undefined {
+  try { return useYearStore().currentSchoolYear || undefined } catch { return undefined }
+}
 
 interface DayItem {
   key: string
@@ -222,7 +227,8 @@ const loadSchedules = async () => {
   if (!filters.selectedClassId) { schedules.value = []; return }
   loading.value = true
   try {
-    const result = await window.ipcRenderer.invoke('schedule:by-class', filters.selectedClassId)
+    const sy = scopedYear()
+    const result = await window.ipcRenderer.invoke('schedule:by-class', sy ? { classId: filters.selectedClassId, schoolYear: sy } : filters.selectedClassId)
     if (result.success) schedules.value = result.data || []
     else schedules.value = []
   } catch (error) {

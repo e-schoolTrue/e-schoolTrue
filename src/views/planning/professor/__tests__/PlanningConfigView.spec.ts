@@ -128,10 +128,10 @@ describe('PlanningConfigView', () => {
 
   it('calls ipcRenderer.invoke for professor:all, grade:all, schedule:all, schedule-config:get on mount', async () => {
     const wrapper = await mountComponent()
-    // verify calls
-    expect(mockInvoke).toHaveBeenCalledWith('professor:all')
+    // verify calls — scopés année courante (undefined ici = pas de Pinia en test → défaut année courante serveur).
+    expect(mockInvoke).toHaveBeenCalledWith('professor:all', undefined)
     expect(mockInvoke).toHaveBeenCalledWith('grade:all')
-    expect(mockInvoke).toHaveBeenCalledWith('schedule:all')
+    expect(mockInvoke).toHaveBeenCalledWith('schedule:all', undefined)
     expect(mockInvoke).toHaveBeenCalledWith('schedule-config:get', expect.any(Object))
     wrapper.unmount()
   })

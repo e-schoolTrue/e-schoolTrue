@@ -28,7 +28,8 @@ export interface ICreateConfigParams {
     classId?: number | null;
     subjectId?: number | null;
     level?: string | null; // Niveau scope (PRESCOLAIRE/PRIMAIRE/SECONDAIRE) ou null = global
-    period?: string | null; // Période spécifique (ex: "Trimestre 1") ou null pour toutes
+    period?: string | null; // Période spécifique (ex: "Trimestre 1") ou null pour toutes (JAMAIS une année)
+    schoolYear?: string | null; // Année scolaire canonique YYYY-YYYY (absent → courante + warn, invalide → VALIDATION)
     finalGradeBase: number;
     calculationStrategy?: CalculationStrategy;
     normalizeScores?: boolean;
@@ -44,7 +45,8 @@ export interface IGetConfigParams {
     classId?: number | null;
     subjectId?: number | null;
     level?: string | null; // Niveau scope (étanche : jamais de fallback inter-niveaux)
-    period?: string | null; // Période spécifique ou null (toutes périodes)
+    period?: string | null; // Période spécifique ou null (toutes périodes, JAMAIS une année)
+    schoolYear?: string | null; // Année scolaire canonique YYYY-YYYY (absent → courante + warn, invalide → VALIDATION)
 }
 
 // ===================================================================

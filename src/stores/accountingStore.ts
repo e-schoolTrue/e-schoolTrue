@@ -186,8 +186,17 @@ export const useAccountingStore = defineStore('accounting', () => {
     loading.value = true
     error.value = null
     try {
-      // Verrou : dashboard scopé sur l'année du login (backend `currentSY` en repli).
+      // Scope année courante exigé : sans année → empty-state (zéro mock, jamais global).
       const schoolYear = loginSchoolYear()
+      if (!schoolYear) {
+        kpis.value = { encaisseMois: 0, impayesTotal: 0, depensesMois: 0, soldeCaisse: 0, elevesAJour: 0, elevesEnRetard: 0, effectifTotal: 0, tauxRecouvrement: 0 }
+        curveLabels.value = []
+        curveEntrees.value = []
+        curveSorties.value = []
+        donutTypes.value = { labels: [], values: [] }
+        donutModes.value = { labels: [], values: [] }
+        return
+      }
       const data = await strictInvoke<Partial<AccountingKpis> & {
         curve?: CurvePoint[]
         totalEleves?: number
@@ -195,7 +204,7 @@ export const useAccountingStore = defineStore('accounting', () => {
         salairesMois?: number
         paiementsMois?: number
         currency?: string
-      }>('comptabilite:dashboard', schoolYear ? { schoolYear } : {})
+      }>('comptabilite:dashboard', { schoolYear })
       const effectif = Number(data.effectifTotal ?? data.totalEleves ?? 0)
       const aJour = Number(data.elevesAJour ?? 0)
       const enRetard = Number(data.elevesEnRetard ?? 0)
@@ -220,7 +229,7 @@ export const useAccountingStore = defineStore('accounting', () => {
         curveEntrees.value = []
         curveSorties.value = []
       }
-      const rep = await strictInvoke<{ types?: { labels: string[]; values: number[] }; modes?: { labels: string[]; values: number[] } }>('comptabilite:repartition', schoolYear ? { schoolYear } : {})
+      const rep = await strictInvoke<{ types?: { labels: string[]; values: number[] }; modes?: { labels: string[]; values: number[] } }>('comptabilite:repartition', { schoolYear })
       donutTypes.value = rep?.types ?? { labels: [], values: [] }
       donutModes.value = rep?.modes ?? { labels: [], values: [] }
     } catch (err) {
@@ -249,11 +258,13 @@ export const useAccountingStore = defineStore('accounting', () => {
     }
   }
 
-  /** Charge les dépenses — strict, sans mock. Tolère `{ items }` et `[]`. */
+  /** Charge les dépenses — strict, scopé année. Sans année → empty-state. */
   async function fetchExpenses(): Promise<void> {
     error.value = null
     try {
-      const raw = await strictInvoke<ExpenseRow[] | { items?: Array<Record<string, unknown>> }>('expense:list')
+      const schoolYear = loginSchoolYear()
+      if (!schoolYear) { expenses.value = []; return }
+      const raw = await strictInvoke<ExpenseRow[] | { items?: Array<Record<string, unknown>> }>('expense:list', { schoolYear })
       if (Array.isArray(raw)) {
         expenses.value = raw
       } else if (Array.isArray(raw?.items)) {
@@ -277,10 +288,31 @@ export const useAccountingStore = defineStore('accounting', () => {
     }
   }
 
-  /** Crée une dépense — garde mot de passe puis strict, sans mock. */
-  async function createExpense(payload: Omit<ExpenseRow, 'id'>): Promise<boolean> {
+  function newIdempotencyKey(): string {
     try {
-      const res = await guarded(true, () => strictInvoke<{ id?: number }>('expense:create', payload))
+      const c = window.crypto as unknown as { randomUUID?: () => string }
+      if (c?.randomUUID) return c.randomUUID()
+    } catch { /* repli Math.random ci-dessous */ }
+    return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (ch) => {
+      const r = (Math.random() * 16) | 0
+      return (ch === 'x' ? r : (r & 0x3) | 0x8).toString(16)
+    })
+  }
+
+  /** Crée une dépense — garde mot de passe puis strict, scopé année. */
+  async function createExpense(payload: Omit<ExpenseRow, 'id'> & { idempotencyKey?: string }): Promise<boolean> {
+    // Clé générée UNE fois ici si l'appelant n'en fournit pas : le `guarded` rejoue
+    // le MÊME objet `body` sur verrouillage (jamais régénéré).
+    // Scope année du login injecté si absent (jamais global).
+    const schoolYear = loginSchoolYear()
+    const withYear = schoolYear && !(payload as Record<string, unknown>)?.schoolYear
+      ? { ...payload, schoolYear }
+      : payload
+    const body = (withYear as Record<string, unknown>)?.idempotencyKey
+      ? withYear
+      : { ...withYear, idempotencyKey: newIdempotencyKey() }
+    try {
+      const res = await guarded(true, () => strictInvoke<{ id?: number }>('expense:create', body))
       const next: ExpenseRow = { ...payload, id: res?.id ?? Date.now() }
       expenses.value = [next, ...expenses.value]
       cashDay.value.totalSorties += payload.montant
@@ -292,13 +324,15 @@ export const useAccountingStore = defineStore('accounting', () => {
     }
   }
 
-  /** Charge la journée de caisse — strict, sans mock. Tolère `{ items }` et `[]` pour mouvements. */
+  /** Charge la journée de caisse — strict, scopé année. Tolère `{ items }` et `[]` pour mouvements. */
   async function fetchCashDay(dateISO: string): Promise<void> {
     error.value = null
     try {
-      const data = await strictInvoke<CashDay>('cash:day', dateISO)
+      const schoolYear = loginSchoolYear()
+      const dayArg = schoolYear ? { date: dateISO, schoolYear } : { date: dateISO }
+      const data = await strictInvoke<CashDay>('cash:day', dayArg)
       cashDay.value = { ...data, date: dateISO }
-      const rawMov = await strictInvoke<CashMovement[] | { items?: CashMovement[] }>('cash:movements', dateISO)
+      const rawMov = await strictInvoke<CashMovement[] | { items?: CashMovement[] }>('cash:movements', dayArg)
       movements.value = Array.isArray(rawMov) ? rawMov : Array.isArray(rawMov?.items) ? rawMov.items : []
     } catch (err) {
       movements.value = []
@@ -307,10 +341,11 @@ export const useAccountingStore = defineStore('accounting', () => {
     }
   }
 
-  /** Ouvre la caisse du jour — garde mot de passe puis strict. */
+  /** Ouvre la caisse du jour — garde mot de passe puis strict, scopé année. */
   async function openCash(fond: number): Promise<void> {
     try {
-      await guarded(true, () => strictInvoke('cash:open', { fond }))
+      const schoolYear = loginSchoolYear()
+      await guarded(true, () => strictInvoke('cash:open', schoolYear ? { fond, schoolYear } : { fond }))
       cashDay.value = { ...cashDay.value, ouvert: true, fondOuverture: fond, cloture: false }
     } catch (err) {
       fail('ouverture caisse', err)
@@ -318,10 +353,11 @@ export const useAccountingStore = defineStore('accounting', () => {
     }
   }
 
-  /** Clôture la caisse — garde FRAÎCHE (60 s) puis strict. */
+  /** Clôture la caisse — garde FRAÎCHE (60 s) puis strict, scopé année. */
   async function closeCash(soldeReel: number): Promise<number> {
     try {
-      await guarded(true, () => strictInvoke('cash:close', { soldeReel }))
+      const schoolYear = loginSchoolYear()
+      await guarded(true, () => strictInvoke('cash:close', schoolYear ? { soldeReel, schoolYear } : { soldeReel }))
       const ecart = soldeReel - cashDay.value.soldeTheorique
       cashDay.value = { ...cashDay.value, soldeReel, ecart, cloture: true }
       return ecart
@@ -331,10 +367,14 @@ export const useAccountingStore = defineStore('accounting', () => {
     }
   }
 
-  /** Ajoute un mouvement de caisse — garde mot de passe puis strict. */
+  /** Ajoute un mouvement de caisse — garde mot de passe puis strict, scopé année. */
   async function addMovement(payload: Omit<CashMovement, 'id'>): Promise<void> {
     try {
-      await guarded(true, () => strictInvoke('cash:addMovement', payload))
+      const schoolYear = loginSchoolYear()
+      const body = schoolYear && !(payload as Record<string, unknown>)?.schoolYear
+        ? { ...payload, schoolYear }
+        : payload
+      await guarded(true, () => strictInvoke('cash:addMovement', body))
       const next: CashMovement = { ...payload, id: Date.now() }
       movements.value = [next, ...movements.value]
       if (payload.sens === 'entree') cashDay.value.totalEntrees += payload.montant
@@ -346,12 +386,14 @@ export const useAccountingStore = defineStore('accounting', () => {
     }
   }
 
-  /** Charge les heures enseignants (mois/année) — strict, sans mock. Tolère `{ items }` et `[]`. */
-  async function fetchTeacherHours(mois?: string, annee?: number): Promise<void> {
+  /** Charge les heures enseignants (mois/année/année scolaire) — strict, scopé année. Tolère `{ items }` et `[]`. */
+  async function fetchTeacherHours(mois?: string, annee?: number, schoolYear?: string): Promise<void> {
     error.value = null
     try {
+      const sy = schoolYear ?? loginSchoolYear()
+      if (!sy) { teacherHours.value = []; return }
       const month = mois ?? (annee ? `${annee}-${String(new Date().getMonth() + 1).padStart(2, '0')}` : undefined)
-      const raw = await strictInvoke<TeacherHourRow[] | { items?: TeacherHourRow[] }>('teacher:hours', { month, mois: month, annee })
+      const raw = await strictInvoke<TeacherHourRow[] | { items?: TeacherHourRow[] }>('teacher:hours', { month, mois: month, annee, schoolYear: sy })
       const rows = Array.isArray(raw) ? raw : Array.isArray(raw?.items) ? raw.items : []
       teacherHours.value = rows
     } catch (err) {
@@ -361,10 +403,11 @@ export const useAccountingStore = defineStore('accounting', () => {
     }
   }
 
-  /** Valide une ligne enseignant — garde mot de passe puis strict. */
+  /** Valide une ligne enseignant — garde mot de passe puis strict, scopé année. */
   async function validateTeacher(id: number): Promise<void> {
     try {
-      await guarded(true, () => strictInvoke('teacher:validate', id))
+      const schoolYear = loginSchoolYear()
+      await guarded(true, () => strictInvoke('teacher:validate', schoolYear ? { id, schoolYear } : id))
       teacherHours.value = teacherHours.value.map((t) => (t.id === id ? { ...t, statut: 'valide' } : t))
     } catch (err) {
       fail('validation ligne', err)
@@ -372,11 +415,16 @@ export const useAccountingStore = defineStore('accounting', () => {
     }
   }
 
-  /** Paie une ligne enseignant — garde FRAÎCHE (60 s) puis strict. */
+  /** Paie une ligne enseignant — garde FRAÎCHE (60 s) puis strict, scopé année. */
   async function payTeacher(id: number, payload?: Record<string, unknown>): Promise<void> {
     try {
       // Rejoué à l'identique : le MÊME `payload` (même idempotencyKey) est réutilisé.
-      const body = payload ? { id, ...payload } : id
+      // Scope année du login injecté si absent (jamais global).
+      const schoolYear = loginSchoolYear()
+      const withYear = payload && schoolYear && !(payload as Record<string, unknown>)?.schoolYear
+        ? { ...payload, schoolYear }
+        : payload
+      const body = withYear ? { id, ...withYear } : (schoolYear ? { id, schoolYear } : id)
       await guarded(true, () => strictInvoke('teacher:pay', body))
       teacherHours.value = teacherHours.value.map((t) => (t.id === id ? { ...t, statut: 'paye' } : t))
     } catch (err) {
@@ -385,12 +433,16 @@ export const useAccountingStore = defineStore('accounting', () => {
     }
   }
 
-  /** Paie un lot d'enseignants — garde FRAÎCHE (60 s) puis strict. */
+  /** Paie un lot d'enseignants — garde FRAÎCHE (60 s) puis strict, scopé année. */
   async function payTeacherBatch(ids: number[], payload?: Record<string, unknown>): Promise<void> {
     try {
       // P1 : le payload contient { month, batchKey, idempotencyKeys: { [profId]: `${batchKey}-${profId}-${month}` } }.
       // Rejoué à l'identique : le MÊME objet est réutilisé (idempotence par enseignant préservée).
-      const body = { ids, ...(payload ?? {}) }
+      // Scope année du login injecté si absent (jamais global).
+      const schoolYear = loginSchoolYear()
+      const base = { ids, ...(payload ?? {}) } as Record<string, unknown>
+      if (schoolYear && !base.schoolYear) base.schoolYear = schoolYear
+      const body = base
       await guarded(true, () => strictInvoke('teacher:payBatch', body))
       teacherHours.value = teacherHours.value.map((t) => (ids.includes(t.id) ? { ...t, statut: 'paye' } : t))
     } catch (err) {

@@ -1,9 +1,10 @@
-import { Entity, PrimaryGeneratedColumn, Column, OneToMany, OneToOne, JoinColumn, ManyToOne, Index } from "typeorm";
+import { Entity, PrimaryGeneratedColumn, Column, OneToMany, OneToOne, JoinColumn, ManyToOne, Index, Unique } from "typeorm";
 import { ScholarshipEntity } from "./scholarship";
 import { GradeEntity } from "./grade";
 
 @Entity("payment_configs")
 @Index("IDX_payment_configs_schoolYear", ["schoolYear"])
+@Unique("UQ_payment_configs_class_schoolYear", ["classId", "schoolYear"])
 export class PaymentConfigEntity {
     @PrimaryGeneratedColumn()
     id!: number;
@@ -95,6 +96,9 @@ export class TranchConfigEntity {
     amount!: number;
     @Column({ type: "integer", nullable: true })
     tranchMonthCount?: number;
+    /** Ordre d'affichage/imputation (migration 180, défaut 0 = ordre d'insertion via id). */
+    @Column({ type: "integer", default: 0 })
+    position!: number;
     @ManyToOne(() => PaymentAnnualConfigEntity, {onDelete: 'CASCADE'})
     paymentAnnualConfig?:PaymentAnnualConfigEntity
     @OneToMany(() => TrancheEntryEntity, tranch => tranch.tranchConfig)

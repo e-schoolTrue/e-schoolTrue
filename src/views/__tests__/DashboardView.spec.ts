@@ -130,8 +130,10 @@ describe('DashboardView', () => {
     expect(mockInvoke).toHaveBeenCalledWith('dashboard:stats', undefined)
     expect(mockInvoke).toHaveBeenCalledWith('school:get')
     expect(mockInvoke).toHaveBeenCalledWith('dashboard:paymentStats', undefined)
-    expect(mockInvoke).toHaveBeenCalledWith('dashboard:professorPaymentStats')
-    expect(mockInvoke).toHaveBeenCalledWith('dashboard:absenceStats')
+    // Verrou année : TOUS les canaux dashboard reçoivent l'année du menu
+    // (`undefined` ici = pas de Pinia en test → défaut année courante serveur).
+    expect(mockInvoke).toHaveBeenCalledWith('dashboard:professorPaymentStats', undefined)
+    expect(mockInvoke).toHaveBeenCalledWith('dashboard:absenceStats', undefined)
     expect(wrapper.vm.stats).toBeTruthy()
     expect(wrapper.vm.stats.stats.totalStudents).toBe(150)
     expect(wrapper.vm.stats.stats.totalProfessors).toBe(12)

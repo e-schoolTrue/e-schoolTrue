@@ -42,6 +42,7 @@ import { License } from "../backend/entities/licence";
 import { ScheduleConfigEntity } from "../backend/entities/scheduleConfig";
 import { ScheduleEntity } from "../backend/entities/schedule";
 import { TranchConfigEntity } from "../backend/entities/paymentConfig";
+import { CustomPaymentConfigEntity } from "../backend/entities/customPaymentConfig";
 import { InscriptionFeeEntity } from "../backend/entities/paymentConfig";
 import { TrancheEntryEntity } from "../backend/entities/paymentConfig";
 import { PaymentAnnualConfigEntity } from "../backend/entities/paymentConfig";
@@ -116,6 +117,7 @@ export const cliEntities = [
   ReceiptCounterEntity,
   ProfessorPaymentCounterEntity,
   FeeItemEntity,
+  CustomPaymentConfigEntity,
 ];
 
 export function resolveMigrationsGlob(): string {

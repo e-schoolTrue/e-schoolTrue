@@ -165,6 +165,7 @@ import { ref, computed, watch } from 'vue';
 import { ElMessage } from 'element-plus';
 import { Search, Printer } from '@element-plus/icons-vue';
 import { useCurrency } from '@/composables/useCurrency';
+import { useYearStore } from '@/stores/yearStore';
 
 interface Props {
   visible: boolean;
@@ -246,7 +247,13 @@ const loadDailyPayments = async () => {
 
   loading.value = true;
   try {
-    const result = await window.ipcRenderer.invoke('payment:getByDate', selectedDate.value);
+    // Scopé année du menu : `payment:getByDate` ne prend que la date côté
+    // backend actuel — l'année voyage en 2e arg (ignoré si non supporté,
+    // compatible avant/arrière).
+    let schoolYear: string | undefined;
+    try { schoolYear = useYearStore().currentSchoolYear || undefined; } catch { schoolYear = undefined; }
+    const args = schoolYear ? [selectedDate.value, { schoolYear }] : [selectedDate.value];
+    const result = await window.ipcRenderer.invoke('payment:getByDate', ...args);
     
     if (result.success && result.data) {
       dailyPayments.value = result.data;

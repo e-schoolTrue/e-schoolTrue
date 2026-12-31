@@ -451,6 +451,8 @@ import { ref, computed, onMounted, watch } from 'vue';
 import { ElMessage } from 'element-plus';
 import { Icon } from '@iconify/vue';
 import * as XLSX from 'xlsx';
+import { useYearStore } from '@/stores/yearStore';
+import { matchesSchoolYearValue } from '@/utils/schoolYear';
 
 interface Grade {
   id: number;
@@ -666,7 +668,9 @@ const loadGrades = async () => {
 const loadAbsences = async () => {
   loading.value = true;
   try {
-    const result = await window.ipcRenderer.invoke('absence:allStudent');
+    let schoolYear: string | undefined;
+    try { schoolYear = useYearStore().currentSchoolYear || undefined; } catch { schoolYear = undefined; }
+    const result = await window.ipcRenderer.invoke('absence:allStudent', schoolYear ? { schoolYear } : undefined);
     
     if (result?.success) {
       absences.value = result.data.map((absence: any) => {
@@ -704,13 +708,20 @@ watch(() => showAddDialog.value, (newValue) => {
 
 const loadStudentsForAdd = async () => {
   try {
-    const result = await window.ipcRenderer.invoke('student:all');
+    // Scopé année du menu — serveur fait foi, repli client legacy-aware.
+    let schoolYear: string | undefined;
+    try { schoolYear = useYearStore().currentSchoolYear || undefined; } catch { schoolYear = undefined; }
+    const result = await window.ipcRenderer.invoke('student:all', schoolYear ? {
+      page: 1, pageSize: 5000, filters: { schoolYear },
+    } : undefined);
     if (result?.success === false) {
       throw new Error(result?.message || result?.error || 'Erreur lors du chargement des élèves');
     }
     const raw = Array.isArray(result?.data) ? result.data : (result?.data?.students ?? []);
     if (!Array.isArray(raw)) return;
-    studentsForAdd.value = raw;
+    studentsForAdd.value = schoolYear
+      ? raw.filter((s: { schoolYear?: string }) => matchesSchoolYearValue(s.schoolYear, schoolYear as string))
+      : raw;
   } catch (error) {
     console.error('Erreur lors du chargement des élèves:', error);
     ElMessage.error("Erreur lors du chargement des élèves");

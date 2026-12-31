@@ -176,6 +176,8 @@
 import { ref, computed, onMounted } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import { Icon } from '@iconify/vue';
+import { useYearStore } from '@/stores/yearStore';
+import { matchesSchoolYearValue } from '@/utils/schoolYear';
 
 interface Student {
   id: number;
@@ -258,7 +260,10 @@ const getInitials = (student: Student): string => {
 const loadVacations = async () => {
   loading.value = true;
   try {
-    const result = await window.ipcRenderer.invoke('vacation:getByStudent');
+    // Scopé année du menu si le backend le supporte (2e arg ignoré sinon).
+    let schoolYear: string | undefined;
+    try { schoolYear = useYearStore().currentSchoolYear || undefined; } catch { schoolYear = undefined; }
+    const result = await window.ipcRenderer.invoke('vacation:getByStudent', schoolYear ? { schoolYear } : undefined);
     if (result.success) {
       vacations.value = result.data;
     } else {
@@ -274,7 +279,13 @@ const loadVacations = async () => {
 
 const loadStudents = async () => {
   try {
-    const result = await window.ipcRenderer.invoke('student:all');
+    // Scopé année du menu — serveur fait foi via `schoolYearMatchValues`,
+    // repli client legacy-aware.
+    let schoolYear: string | undefined;
+    try { schoolYear = useYearStore().currentSchoolYear || undefined; } catch { schoolYear = undefined; }
+    const result = await window.ipcRenderer.invoke('student:all', schoolYear ? {
+      page: 1, pageSize: 5000, filters: { schoolYear },
+    } : undefined);
     if (result.success === false) {
       throw new Error(result.message || result.error || 'Erreur lors du chargement des étudiants');
     }
@@ -286,7 +297,9 @@ const loadStudents = async () => {
     if (!Array.isArray(raw)) {
       throw new Error(result.message || 'Réponse étudiants invalide');
     }
-    students.value = raw;
+    students.value = schoolYear
+      ? raw.filter((s: { schoolYear?: string }) => matchesSchoolYearValue(s.schoolYear, schoolYear as string))
+      : raw;
   } catch (error) {
     console.error('Erreur:', error);
     ElMessage.error('Erreur lors du chargement des étudiants');

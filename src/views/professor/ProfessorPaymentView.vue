@@ -146,11 +146,13 @@
               <el-table-column label="Date" prop="createdAt" width="120">
                 <template #default="{ row }">{{ formatDateJJMMAAAA(row.createdAt) }}</template>
               </el-table-column>
-              <el-table-column label="Actions" width="150" fixed="right" align="center">
+              <el-table-column label="Actions" width="220" fixed="right" align="center">
                 <template #default="{ row }">
                   <el-button-group>
-                    <el-button type="primary" circle size="small" :icon="Printer" @click="goBulletin(row)" />
-                    <el-button type="warning" circle size="small" :icon="Edit" @click="editPayment(row)" />
+                    <el-button type="primary" circle size="small" :icon="Printer" title="Bulletin" @click="goBulletin(row)" />
+                    <el-button type="warning" circle size="small" :icon="Edit" title="Modifier" @click="editPayment(row)" />
+                    <el-button type="danger" circle size="small" :icon="Delete" title="Annuler" @click="cancelPayment(row)" />
+                    <el-button type="success" circle size="small" :icon="Refresh" title="Restaurer (lève l'annulation)" @click="restorePayment(row)" />
                   </el-button-group>
                 </template>
               </el-table-column>
@@ -237,8 +239,8 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
-import { ElMessage } from 'element-plus';
-import { Plus, Download, Printer, Edit, Money, User, Refresh, Search } from '@element-plus/icons-vue';
+import { ElMessage, ElMessageBox } from 'element-plus';
+import { Plus, Download, Printer, Edit, Delete, Money, User, Refresh, Search } from '@element-plus/icons-vue';
 import { jsPDF } from 'jspdf';
 import printJS from 'print-js';
 import * as XLSX from 'xlsx';
@@ -248,8 +250,13 @@ import SalarySlipPreview from '@/components/accounting/SalarySlipPreview.vue';
 import CurrencyDisplay from '@/components/common/CurrencyDisplay.vue';
 import { useCurrency } from '@/composables/useCurrency';
 import { useAccountingStore, type TeacherHourRow } from '@/stores/accountingStore';
+import { useYearStore } from '@/stores/yearStore';
 import { strictInvoke } from '@/utils/ipc';
-import { isNoSecretError, mapAccountingError, openGuardedForm } from '@/composables/useAccountingGuard';
+
+function scopedYear(): string | undefined {
+  try { return useYearStore().currentSchoolYear || undefined; } catch { return undefined; }
+}
+import { ensureUnlock, isAccountingLockError, isNoSecretError, mapAccountingError, openGuardedForm } from '@/composables/useAccountingGuard';
 import type { IProfessorPaymentData } from '@/types/payment';
 
 interface Teaching { class?: { name: string }; course?: { name: string } }
@@ -406,18 +413,29 @@ async function loadSchool(): Promise<void> {
 }
 async function loadStats(): Promise<void> {
   try {
+    // Scope année courante : Total Professeurs 32 → 0 en année vide (empty-state, jamais global).
+    const sy = scopedYear();
+    if (!sy) { totalProfessors.value = 0; totalPaid.value = 0; return; }
     // Lectures seules : strictInvoke (jamais de window.ipcRenderer direct).
-    const r = await strictInvoke<{ nbr_child?: number }>('professor:count').catch(() => null);
+    const r = await strictInvoke<{ nbr_child?: number }>('professor:count', { schoolYear: sy }).catch(() => null);
     if (r) totalProfessors.value = Number(r.nbr_child) || 0;
-    const s = await strictInvoke<{ totalPaid?: number }>('professor:payments:stats').catch(() => null);
+    else totalProfessors.value = 0;
+    const s = await strictInvoke<{ totalPaid?: number }>('professor:payments:stats', { schoolYear: sy }).catch(() => null);
     if (s) totalPaid.value = Number(s.totalPaid) || 0;
+    else totalPaid.value = 0;
   } catch (e) { console.error(e); }
 }
 async function loadPayments(): Promise<void> {
   loading.value = true;
   try {
+    const sy = scopedYear();
+    if (!sy) {
+      totalProfessors.value = 0; totalPaid.value = 0;
+      payments.value = []; handleFilter();
+      return;
+    }
     await loadStats();
-    const data = await strictInvoke<Payment[]>('professor:payments:list', { month: filters.value.month, status: filters.value.paymentStatus });
+    const data = await strictInvoke<Payment[]>('professor:payments:list', { month: filters.value.month, status: filters.value.paymentStatus, schoolYear: sy });
     payments.value = Array.isArray(data) ? data : [];
     handleFilter();
     applyIdFromQuery();
@@ -439,7 +457,9 @@ function handleFilter(): void {
 async function chargerHeures(): Promise<void> {
   hoursLoading.value = true; hoursError.value = null; currentHour.value = null;
   try {
-    await accStore.fetchTeacherHours(`${annee.value}-${mois.value}`, annee.value);
+    const sy = scopedYear();
+    if (!sy) { accStore.teacherHours = []; return; }
+    await accStore.fetchTeacherHours(`${annee.value}-${mois.value}`, annee.value, sy);
     if (!accStore.teacherHours.length) return;
     await loadSchool();
   } catch (err) { hoursError.value = err instanceof Error ? err.message : 'Chargement heures impossible (zéro mock)'; }
@@ -483,7 +503,7 @@ async function payRow(row: TeacherHourRow): Promise<void> {
   try { opened = await openGuardedForm(async () => undefined); }
   catch (err) { handleGuardError(err); return; }
   if (!opened) return;
-  try { await accStore.payTeacher(row.id, { month: `${annee.value}-${mois.value}`, idempotencyKey: uuidv4() }); ElMessage.success('Paiement enregistré'); }
+  try { await accStore.payTeacher(row.id, { month: `${annee.value}-${mois.value}`, idempotencyKey: uuidv4(), schoolYear: scopedYear() }); ElMessage.success('Paiement enregistré'); }
   catch (err) { handleGuardError(err); }
 }
 async function validerEtPayer(): Promise<void> {
@@ -498,7 +518,7 @@ async function validerEtPayer(): Promise<void> {
     const month = `${annee.value}-${mois.value}`;
     const batchKey = uuidv4();
     const idempotencyKeys: Record<number, string> = Object.fromEntries(selectedHourIds.value.map((id) => [id, `${batchKey}-${id}-${month}`]));
-    await accStore.payTeacherBatch(selectedHourIds.value, { month, batchKey, idempotencyKeys });
+    await accStore.payTeacherBatch(selectedHourIds.value, { month, batchKey, idempotencyKeys, schoolYear: scopedYear() });
     ElMessage.success(`${selectedHourIds.value.length} enseignant(s) payé(s)`);
     selectedHourIds.value = [];
     await chargerHeures(); await loadPayments();
@@ -519,6 +539,7 @@ async function enregistrerHeure(): Promise<void> {
       prime: hourDetail.value.prime, transport: hourDetail.value.transport, avance: hourDetail.value.avance,
       retenue: hourDetail.value.retenue, mode: hourDetail.value.mode, telephone: hourDetail.value.telephone,
       observation: hourDetail.value.observation, montant: heureMontantAPayer.value, idempotencyKey: uuidv4(),
+      schoolYear: scopedYear(),
     });
     ElMessage.success('Paie enregistrée'); await loadPayments();
   } catch (err) { handleGuardError(err); }
@@ -556,6 +577,80 @@ function editPayment(p: Payment): void {
   })();
 }
 function handlePaymentAdded(): void { paymentDialogVisible.value = false; void loadPayments(); }
+// ANNULER UI : prompt motif optionnel + strictInvoke professor:payment:cancel {id, motif, idempotencyKey}.
+// Traçabilité backend : tag [Annulé: motif].
+async function cancelPayment(p: Payment): Promise<void> {
+  let opened = false;
+  try { opened = await openGuardedForm(async () => undefined); }
+  catch (err) { handleGuardError(err); return; }
+  if (!opened) return;
+  let motif = '';
+  try {
+    const res = await ElMessageBox.prompt(
+      `Annuler le paiement ${p.reference || `PAY-ENS-${p.id}`} de ${p.professor.firstname} ${p.professor.lastname} ? Motif optionnel — tracé [Annulé: motif]. Action irréversible côté caisse (contre-écriture).`,
+      'Annuler le paiement',
+      { inputPlaceholder: 'Motif (optionnel) — ex : erreur de saisie, doublon…', confirmButtonText: 'Oui, annuler', cancelButtonText: 'Retour', type: 'warning' },
+    );
+    motif = String((res as { value?: unknown })?.value ?? '').trim().slice(0, 200);
+  } catch { return; }
+  try {
+    await ensureUnlock({ force: true, fresh: true });
+  } catch (guardErr) { handleGuardError(guardErr); return; }
+  const payloadWithKey = { id: p.id, motif, idempotencyKey: uuidv4(), schoolYear: scopedYear() };
+  try {
+    await strictInvoke('professor:payment:cancel', payloadWithKey);
+  } catch (ipcErr) {
+    if (!isAccountingLockError(ipcErr)) {
+      ElMessage.error(ipcErr instanceof Error ? ipcErr.message : 'Annulation impossible');
+      return;
+    }
+    try {
+      await ensureUnlock({ force: true, fresh: true });
+      await strictInvoke('professor:payment:cancel', payloadWithKey);
+    } catch (retryErr) {
+      ElMessage.error(retryErr instanceof Error ? retryErr.message : 'Annulation impossible');
+      return;
+    }
+  }
+  ElMessage.success('Paiement annulé avec succès');
+  await loadPayments();
+}
+// RESTAURER UI : professor:payment:restore (lève le soft-delete + contre-écriture OUT).
+// Liste backend excluant les annulés : bouton idempotent, prêt quand les lignes annulées sont visibles.
+async function restorePayment(p: Payment): Promise<void> {
+  let opened = false;
+  try { opened = await openGuardedForm(async () => undefined); }
+  catch (err) { handleGuardError(err); return; }
+  if (!opened) return;
+  try {
+    await ElMessageBox.confirm(
+      `Restaurer le paiement ${p.reference || `PAY-ENS-${p.id}`} de ${p.professor.firstname} ${p.professor.lastname} ? (contre-écriture)`,
+      'Restaurer le paiement',
+      { confirmButtonText: 'Oui, restaurer', cancelButtonText: 'Retour', type: 'info' },
+    );
+  } catch { return; }
+  try {
+    await ensureUnlock({ force: true, fresh: true });
+  } catch (guardErr) { handleGuardError(guardErr); return; }
+  const payloadWithKey = { id: p.id, idempotencyKey: uuidv4(), schoolYear: scopedYear() };
+  try {
+    await strictInvoke('professor:payment:restore', payloadWithKey);
+  } catch (ipcErr) {
+    if (!isAccountingLockError(ipcErr)) {
+      ElMessage.error(ipcErr instanceof Error ? ipcErr.message : 'Restauration impossible');
+      return;
+    }
+    try {
+      await ensureUnlock({ force: true, fresh: true });
+      await strictInvoke('professor:payment:restore', payloadWithKey);
+    } catch (retryErr) {
+      ElMessage.error(retryErr instanceof Error ? retryErr.message : 'Restauration impossible');
+      return;
+    }
+  }
+  ElMessage.success('Paiement restauré avec succès');
+  await loadPayments();
+}
 function refreshData(): void { void loadPayments(); void chargerHeures(); }
 function exportToExcel(): void {
   try {
@@ -633,7 +728,7 @@ onMounted(async () => { await loadSchool(); await loadPayments(); await chargerH
 </script>
 
 <style scoped>
-.professor-payment { height: 100vh; display: flex; flex-direction: column; }
+.professor-payment { height: calc(100vh - 70px); overflow-y: auto; box-sizing: border-box; display: flex; flex-direction: column; }
 .payment-header { padding: 10px 20px; height: auto; max-height: 120px; }
 .stat-card { transition: transform 0.3s ease; overflow: hidden; border-radius: 8px; box-shadow: 0 4px 12px rgba(0, 0, 0, 0.05); margin-bottom: 5px; }
 .compact-stat-content { display: flex; justify-content: space-between; align-items: center; padding: 10px 15px; }

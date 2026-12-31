@@ -17,6 +17,37 @@
         </el-button>
       </div>
 
+      <el-card shadow="never" style="margin-bottom: 16px">
+        <el-row :gutter="16">
+          <el-col :span="12">
+            <el-form-item label="Ordre d'imputation par défaut (reflété sur reçu)">
+              <el-select v-model="defaultImputation.order" class="full-width">
+                <el-option
+                  v-for="opt in defaultImputation.options"
+                  :key="opt.value"
+                  :label="opt.label"
+                  :value="opt.value"
+                />
+              </el-select>
+              <div class="subtitle">Preview : {{ defaultImputation.previewText }}</div>
+            </el-form-item>
+          </el-col>
+          <el-col :span="12">
+            <el-form-item label="Priorité d'imputation (Inscription → Scolarité → Tranches)">
+              <el-select v-model="defaultPriority" class="full-width">
+                <el-option
+                  v-for="opt in IMPUTATION_PRIORITY_OPTIONS"
+                  :key="opt.value"
+                  :label="opt.label"
+                  :value="opt.value"
+                />
+              </el-select>
+              <div class="subtitle">Stocké en monthlyConfig (Fichier &gt; Configuration).</div>
+            </el-form-item>
+          </el-col>
+        </el-row>
+      </el-card>
+
       <el-table 
         :data="configurations" 
         class="config-table" 
@@ -27,6 +58,11 @@
         <el-table-column label="Frais de Scolarité">
           <template #default="{ row }">
             <currency-display :amount="row.annualAmount" />
+          </template>
+        </el-table-column>
+        <el-table-column label="Ordre imputation" width="220">
+          <template #default>
+            <el-tag type="info">{{ imputationOrderLabel(defaultImputation.order) }}</el-tag>
           </template>
         </el-table-column>
         <el-table-column label="Actions" width="150">
@@ -141,14 +177,17 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed} from 'vue';
+import { ref, computed, onMounted, watch } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
-import { PaymentConfig, PaymentConfigCreateInput } from '@/types/payment';
+import { PaymentConfig, PaymentConfigCreateInput, DEFAULT_IMPUTATION_PRIORITY, IMPUTATION_PRIORITY_OPTIONS } from '@/types/payment';
 import CurrencyDisplay from '@/components/common/CurrencyDisplay.vue';
 import { useCurrency } from '@/composables/useCurrency';
 import WizardViewBase from './WizardViewBase.vue';
 import { ensureUnlock, isAccountingLockError, isNoSecretError, mapAccountingError, openGuardedForm } from '@/composables/useAccountingGuard';
+import { useImputationOrder, imputationOrderLabel } from '@/composables/useImputationOrder';
 import { strictInvoke } from '@/utils/ipc';
+import { buildPaymentConfigList } from '@/utils/paymentConfigList';
+import { useYearStore } from '@/stores/yearStore';
 
 /** Garde STRICT avant chaque écriture compta : modale systématique (mot de passe de connexion). */
 async function guardAccountingWrite(): Promise<void> {
@@ -165,9 +204,31 @@ async function guardAccountingWrite(): Promise<void> {
 const emit = defineEmits(['configuration-saved', 'go-back']);
 const { currency } = useCurrency();
 const configurations = ref<PaymentConfig[]>([]);
+/** ANTI-DOUBLON : IDs réellement configurés en DB — seule source de vérité
+ *  (jamais prix===0 : une « structure sans prix » est légitime). */
+const configuredNormal = ref<Set<string>>(new Set());
 const isLoading = ref(false);
 const isSaving = ref(false);
 const showModal = ref(false);
+// Ordre + priorité d'imputation par défaut (onboarding simplifié — le détail
+// tranches/échéances se règle dans Fichier > Configuration ; stocké en monthlyConfig côté fichier).
+const defaultImputation = useImputationOrder();
+const defaultPriority = ref<string>(DEFAULT_IMPUTATION_PRIORITY);
+const PRIORITY_STORAGE_KEY = 'e-school:onboarding-imputation-priority';
+const ORDER_STORAGE_KEY = 'e-school:onboarding-imputation-order';
+try {
+  const savedPriority = localStorage.getItem(PRIORITY_STORAGE_KEY);
+  if (savedPriority) defaultPriority.value = savedPriority;
+  const savedOrder = localStorage.getItem(ORDER_STORAGE_KEY);
+  if (savedOrder) defaultImputation.setOrder(savedOrder);
+} catch { /* stockage optionnel */ }
+watch(defaultPriority, (v) => {
+  try { localStorage.setItem(PRIORITY_STORAGE_KEY, String(v)); } catch { /* ignore */ }
+});
+watch(() => defaultImputation.order.value, (v) => {
+  try { localStorage.setItem(ORDER_STORAGE_KEY, String(v)); } catch { /* ignore */ }
+});
+onMounted(() => undefined);
 // @ts-ignore
 const currentConfig = ref<PaymentConfig>({
  classId: '',
@@ -193,7 +254,7 @@ const openCreateModal = () => {
           ElMessage.warning("Aucune classe n'est disponible pour configuration");
           return;
         }
-        const nonConfigured = configurations.value.find(c => c.annualAmount === 0);
+        const nonConfigured = configurations.value.find(c => !configuredNormal.value.has(String(c.classId)));
         currentConfig.value = nonConfigured ? { ...nonConfigured } : { ...configurations.value[0] };
         showModal.value = true;
       });
@@ -221,31 +282,40 @@ const openCreateModal = () => {
     })();
   };
   
+  function isAlreadyConfiguredError(err: unknown): boolean {
+    const msg = err instanceof Error ? err.message : String(err ?? '');
+    return /ALREADY_CONFIGURED/.test(msg);
+  }
+
   const saveConfiguration = async () => {
+  // Backend à écrasement systématique : sauvegarde directe, sans modale.
+  // Payload hissé hors du try pour le repli silencieux (vieux backend
+  // retournant encore ALREADY_CONFIGURED).
+  let configData: (PaymentConfigCreateInput & { overwrite?: boolean }) | null = null;
   try {
     isSaving.value = true;
-    
+
     if (!currentConfig.value.classId) {
       ElMessage.error('Veuillez sélectionner une classe');
       return;
     }
-    
+
     if (currentConfig.value.annualAmount <= 0) {
       ElMessage.error('Le montant des frais de scolarité doit être supérieur à 0');
       return;
     }
 
     // Validation des bourses si l'option est activée
-    if (currentConfig.value.allowScholarship && 
-        (!currentConfig.value.scholarshipPercentages || 
-         !Array.isArray(currentConfig.value.scholarshipPercentages) || 
+    if (currentConfig.value.allowScholarship &&
+        (!currentConfig.value.scholarshipPercentages ||
+         !Array.isArray(currentConfig.value.scholarshipPercentages) ||
          currentConfig.value.scholarshipPercentages.length === 0)) {
       ElMessage.error('Veuillez sélectionner au moins un pourcentage de bourse');
       return;
     }
 
     // @ts-ignore
-    const configData: PaymentConfigCreateInput = {
+    configData = {
       classId: String(currentConfig.value.classId),
       annualAmount: Number(currentConfig.value.annualAmount),
       inscriptionFee: Number(currentConfig.value.inscriptionFee || 0),
@@ -254,7 +324,14 @@ const openCreateModal = () => {
       scholarshipPercentages: Array.isArray(currentConfig.value.scholarshipPercentages) 
         ? currentConfig.value.scholarshipPercentages.map(Number) 
         : [],
-      scholarshipCriteria: String(currentConfig.value.scholarshipCriteria || '')
+      scholarshipCriteria: String(currentConfig.value.scholarshipCriteria || ''),
+      // Édition de sa propre ligne : id préservé par buildPaymentConfigList
+      // (jamais ALREADY_CONFIGURED sur soi-même) + année explicite.
+      ...((currentConfig.value as { id?: unknown }).id != null
+        ? { id: (currentConfig.value as { id?: unknown }).id as number }
+        : {}),
+      schoolYear: (currentConfig.value.schoolYear as string | undefined)
+        || (() => { try { return useYearStore().currentSchoolYear || undefined; } catch { return undefined; } })(),
     };
 
     // Garde mot de passe de connexion AVANT chaque écriture (modale systématique).
@@ -275,6 +352,33 @@ const openCreateModal = () => {
     await loadConfigurations();
     showModal.value = false;
   } catch (error) {
+    // Repli silencieux (sans modale) pour un vieux backend qui retournerait
+    // encore ALREADY_CONFIGURED : rejoue une fois avec overwrite:true.
+    if (isAlreadyConfiguredError(error)) {
+      console.warn('[version-skew] vieux backend ALREADY → retry overwrite:true', error);
+      try {
+        await guardAccountingWrite();
+        const overwritePayload = configData ? { ...configData, overwrite: true } : configData;
+        try {
+          await strictInvoke('payment:saveConfig', overwritePayload);
+        } catch (ipcErr) {
+          if (isNoSecretError(ipcErr)) {
+            ElMessage.warning(mapAccountingError(ipcErr));
+            throw ipcErr;
+          }
+          if (!isAccountingLockError(ipcErr)) throw ipcErr;
+          await ensureUnlock({ force: true, fresh: true });
+          await strictInvoke('payment:saveConfig', overwritePayload);
+        }
+        ElMessage.success('Configuration sauvegardée avec succès');
+        await loadConfigurations();
+        showModal.value = false;
+      } catch (retryErr) {
+        console.error('Erreur lors de la sauvegarde (repli silencieux):', retryErr);
+        ElMessage.error(retryErr instanceof Error ? retryErr.message : 'Erreur lors de la sauvegarde');
+      }
+      return;
+    }
     console.error('Erreur lors de la sauvegarde:', error);
     ElMessage.error(error instanceof Error ? error.message : 'Erreur lors de la sauvegarde');
   } finally {
@@ -285,9 +389,12 @@ const openCreateModal = () => {
 const loadConfigurations = async () => {
   isLoading.value = true;
   try {
+    // Scopé année du menu (`payment:getConfigs` accepte { schoolYear }).
+    let sy: string | undefined;
+    try { sy = useYearStore().currentSchoolYear || undefined; } catch { sy = undefined; }
     const [grades, configsRaw] = await Promise.all([
       strictInvoke<Array<{ id: string; name: string }>>('grade:all'),
-      strictInvoke<PaymentConfig[]>('payment:getConfigs').catch(() => [] as PaymentConfig[]),
+      strictInvoke<PaymentConfig[]>('payment:getConfigs', sy ? { schoolYear: sy } : undefined).catch(() => [] as PaymentConfig[]),
     ]);
 
     if (!grades || !grades.length) {
@@ -295,20 +402,11 @@ const loadConfigurations = async () => {
     }
 
     const configs = Array.isArray(configsRaw) ? configsRaw : [];
-    
-    configurations.value = grades.map((grade: { id: string; name: string }) => {
-      const config = configs.find((c: PaymentConfig) => String(c.classId) === String(grade.id));
-      return {
-        classId: String(grade.id),
-        className: grade.name,
-        annualAmount: config ? Number(config.annualAmount) : 0,
-        inscriptionFee: config ? Number(config.inscriptionFee ?? 0) : 0,
-        reInscriptionFee: config ? Number(config.reInscriptionFee ?? 0) : 0,
-        allowScholarship: config ? config.allowScholarship : false,
-        scholarshipPercentages: config ? config.scholarshipPercentages : [],
-        scholarshipCriteria: config ? config.scholarshipCriteria : ''
-      };
-    });
+    configuredNormal.value = new Set(configs.map((c: PaymentConfig) => String(c.classId)));
+
+    // buildPaymentConfigList PRÉSERVE id + schoolYear (même cause racine que la
+    // vue Fichier : sans id, ré-enregistrement → ALREADY_CONFIGURED).
+    configurations.value = buildPaymentConfigList(grades, configs);
 
   } catch (error) {
     console.error("Erreur lors du chargement:", error);

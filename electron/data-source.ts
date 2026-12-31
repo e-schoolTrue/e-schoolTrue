@@ -27,6 +27,7 @@ import { License } from "./backend/entities/licence";
 import { ScheduleConfigEntity } from "./backend/entities/scheduleConfig";
 import { ScheduleEntity } from "./backend/entities/schedule";
 import { TranchConfigEntity } from "./backend/entities/paymentConfig";
+import { CustomPaymentConfigEntity } from "./backend/entities/customPaymentConfig";
 import { InscriptionFeeEntity } from "./backend/entities/paymentConfig";
 import { TrancheEntryEntity } from "./backend/entities/paymentConfig";
 import { PaymentAnnualConfigEntity } from "./backend/entities/paymentConfig";
@@ -52,6 +53,10 @@ import { RoleLegacyFix1760000000000 } from "./migrations/1760000000000-RoleLegac
 import { DriftCatchup3177000000000 } from "./migrations/1770000000000-DriftCatchup3";
 import { ThreeLevels1780000000000 } from "./migrations/1780000000000-ThreeLevels";
 import { ParentTable1790000000000 } from "./migrations/1790000000000-ParentTable";
+import { ImputationOrder1800000000000 } from "./migrations/1800000000000-ImputationOrder";
+import { PaymentConfigsDedupe1810000000000 } from "./migrations/1810000000000-PaymentConfigsDedupe";
+import { TeachingAssignmentSchoolYear1820000000000 } from "./migrations/1820000000000-TeachingAssignmentSchoolYear";
+import { AuditLogRetention1830000000000 } from "./migrations/1830000000000-AuditLogRetention";
 
 const migrations = [
     Baseline1700000000000,
@@ -64,6 +69,10 @@ const migrations = [
     DriftCatchup3177000000000,
     ThreeLevels1780000000000,
     ParentTable1790000000000,
+    ImputationOrder1800000000000,
+    PaymentConfigsDedupe1810000000000,
+    TeachingAssignmentSchoolYear1820000000000,
+    AuditLogRetention1830000000000,
 ];
 
 const entities = [
@@ -117,7 +126,8 @@ const entities = [
     SalarySlipEntity,
     ReceiptCounterEntity,
     ProfessorPaymentCounterEntity,
-    FeeItemEntity
+    FeeItemEntity,
+    CustomPaymentConfigEntity
 ];
 
 export class AppDataSource {

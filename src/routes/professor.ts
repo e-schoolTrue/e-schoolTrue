@@ -15,6 +15,11 @@ export const professorRoutes = [
     component: () => import("@/views/professor/UpdateProfessorView.vue"),
   },
   {
+    path: "/professor/re-enrollment",
+    name: "ProfessorReEnrollment",
+    component: () => import("@/views/professor/ReEnrollmentProfView.vue"),
+  },
+  {
     path: "/professor/:id",
     name: "ProfessorDetails",
     component: () => import("@/views/professor/ProfessorDetailsView.vue"),

@@ -482,6 +482,10 @@ export class FeeItemEntity {
     @Column({ type: "boolean", default: true })
     isActive!: boolean;
 
+    /** Ordre d'affichage (migration 180, défaut 0 = ordre d'insertion via id). */
+    @Column({ type: "integer", default: 0 })
+    position!: number;
+
     @CreateDateColumn()
     created_at!: Date;
 

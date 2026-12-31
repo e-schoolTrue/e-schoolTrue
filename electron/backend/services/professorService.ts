@@ -70,7 +70,8 @@ export class ProfessorService {
             mappedProfessor.teaching = professor.teaching.map(teaching => {
                 const mappedTeaching: ITeachingAssignment = {
                     id: teaching.id,
-                    schoolType: teaching.schoolType === 'PRIMARY' ? 'PRIMARY' : 'SECONDARY'
+                    schoolType: teaching.schoolType === 'PRIMARY' ? 'PRIMARY' : 'SECONDARY',
+                    schoolYear: (teaching as TeachingAssignmentEntity).schoolYear ?? null
                 };
                 
                 if (teaching.class) {
@@ -189,6 +190,14 @@ export class ProfessorService {
             const schoolName = schoolInfo.data?.name || undefined;
             const UserId = getCurrentSupabaseUserId();
 
+            // Année de l'AFFECTATION (réinscription prof manuelle) : payload explicite,
+            // sinon année courante. Jamais auto-clonée (sanctuaire cloneYearConfigs).
+            const { resolveTargetSchoolYear } = await import("../lib/yearGuard");
+            const teachingYear = await resolveTargetSchoolYear(
+                (professorData as { schoolYear?: unknown }).schoolYear ??
+                (professorData.teaching as { schoolYear?: unknown } | undefined)?.schoolYear
+            );
+
             const result = await dataSource.manager.transaction(async transactionalEntityManager => {
                 // Create or find diploma if provided
                 let diploma;
@@ -297,7 +306,8 @@ export class ProfessorService {
                         schoolType: professorData.teaching.schoolType,
                         teachingType: professorData.teaching.schoolType === 'PRIMARY' 
                             ? TEACHING_TYPE.CLASS_TEACHER 
-                            : TEACHING_TYPE.SUBJECT_TEACHER
+                            : TEACHING_TYPE.SUBJECT_TEACHER,
+                        schoolYear: teachingYear
                     });
 
                     // Handle PRIMARY teaching type - robust fallback with Number.isFinite guards
@@ -434,6 +444,13 @@ export class ProfessorService {
             await this.ensureRepositoriesInitialized();
             const dataSource = AppDataSource.getInstance();
 
+            // Année de la RÉAFFECTATION manuelle (payload explicite, sinon courante).
+            const { resolveTargetSchoolYear: resolveUpdateYear } = await import("../lib/yearGuard");
+            const updateTeachingYear = await resolveUpdateYear(
+                (professorData as { schoolYear?: unknown }).schoolYear ??
+                (professorData.teaching as { schoolYear?: unknown } | undefined)?.schoolYear
+            );
+
             return await dataSource.manager.transaction(async transactionalEntityManager => {
                 // Récupérer le professeur existant avec toutes ses relations
                 const existingProfessor = await transactionalEntityManager.findOne(ProfessorEntity, {
@@ -558,7 +575,8 @@ export class ProfessorService {
                     const teachingAssignment = this.teachingAssignmentRepository.create({
                         professor: existingProfessor,
                         schoolType: professorData.teaching.schoolType,
-                        teachingType: teachingType
+                        teachingType: teachingType,
+                        schoolYear: updateTeachingYear
                     });
 
                     // Robust fallback: accepte classId OU class.id OU selectedClasses[0], courseId OU course.id OU selectedCourse - with Number.isFinite guards
@@ -714,11 +732,25 @@ export class ProfessorService {
     }
     
 
-    async getAllProfessors(): Promise<IProfessorServiceResponse> {
+    // ANNUAIRE GLOBAL par défaut (listes, planning, paie : comportement historique inchangé).
+    // Avec `schoolYear` canonique → seuls les profs RÉAFFECTÉS sur l'année (STRICT,
+    // affectations sans année exclues) : 0 en année vide. Format accepté : canonique
+    // "2026-2027" ou objet IPC { schoolYear } (compat DashboardView `professor:all`).
+    async getAllProfessors(schoolYear?: string | { schoolYear?: string }): Promise<IProfessorServiceResponse> {
         try {
             await this.ensureRepositoriesInitialized();
-            
-            const professors = await this.professorRepository
+
+            const raw = typeof schoolYear === 'string' ? schoolYear : schoolYear?.schoolYear;
+            let scopedCanon: string | null = null;
+            if (raw != null && String(raw).trim() !== '') {
+                const { normalizeSchoolYear } = await import("../lib/schoolYear");
+                const { resolveTargetSchoolYear } = await import("../lib/yearGuard");
+                if (!normalizeSchoolYear(raw)) {
+                    logger.warn(`[professorService.getAllProfessors] schoolYear invalide "${String(raw).slice(0, 32)}" → année courante (compat)`);
+                }
+                scopedCanon = await resolveTargetSchoolYear(raw);
+            }
+            const qb = this.professorRepository
                 .createQueryBuilder("professor")
                 .leftJoinAndSelect("professor.photo", "photo")
                 .leftJoinAndSelect("professor.documents", "documents")
@@ -727,8 +759,19 @@ export class ProfessorService {
                 .leftJoinAndSelect("professor.teaching", "teaching")
                 .leftJoinAndSelect("teaching.class", "class")
                 .leftJoinAndSelect("teaching.course", "course")
-                .leftJoinAndSelect("teaching.grades", "grades")
-                .getMany();
+                .leftJoinAndSelect("teaching.grades", "grades");
+            let professors;
+            if (scopedCanon) {
+                const { schoolYearMatchValues } = await import("../lib/schoolYear");
+                const sys = schoolYearMatchValues(scopedCanon);
+                // INNER JOIN : seuls les profs ayant ≥1 affectation STRICT sur l'année.
+                professors = await qb
+                    .innerJoin("professor.teaching", "teachingScoped", "teachingScoped.schoolYear IN (:...sys)", { sys })
+                    .where("teachingScoped.deleted_at IS NULL")
+                    .getMany();
+            } else {
+                professors = await qb.getMany();
+            }
             
             const mappedProfessors = professors.map(professor => this.mapToProfessorDetails(professor));
             
@@ -807,14 +850,22 @@ export class ProfessorService {
         }
     }
 
+    /**
+     * RÉINSCRIPTION PROF manuelle (jamais auto) : crée une affectation tamponnée à
+     * l'année (payload explicite, sinon année courante). Le dashboard compte le prof
+     * sur l'année dès qu'≥1 affectation STRICT existe → 0 tant que non réaffecté.
+     */
     async assignTeaching(professorId: number, assignment: {
         teachingType: TEACHING_TYPE;
         classId?: number;
         courseId?: number;
         gradeIds?: number[];
+        schoolYear?: string;
     }): Promise<IProfessorServiceResponse> {
         try {
             await this.ensureRepositoriesInitialized();
+            const { resolveTargetSchoolYear } = await import("../lib/yearGuard");
+            const assignYear = await resolveTargetSchoolYear(assignment.schoolYear);
             
             const professor = await this.professorRepository.findOne({
                 where: { id: professorId }
@@ -832,6 +883,7 @@ export class ProfessorService {
             const teachingAssignment = new TeachingAssignmentEntity();
             teachingAssignment.professor = professor;
             teachingAssignment.teachingType = assignment.teachingType;
+            teachingAssignment.schoolYear = assignYear;
 
             if (assignment.teachingType === TEACHING_TYPE.CLASS_TEACHER) {
                 if (!assignment.classId) {
@@ -883,6 +935,221 @@ export class ProfessorService {
         }
     }
 
+    /**
+     * RÉINSCRIPTION PROF manuelle (jamais auto) : clone la dernière affectation
+     * vers l'année cible explicite (payload `schoolYear`/`targetSchoolYear`,
+     * sinon année courante résolue par date). Idempotent : si une affectation
+     * existe déjà sur l'année cible → succès avec `data.already === true`
+     * (aucune ligne créée). Refuse `YEAR_CLOSED`. Audit best-effort.
+     * Le dashboard compte le prof sur l'année dès qu'≥1 affectation STRICT
+     * existe → la réinscription le fait apparaître sur l'année cible.
+     */
+    async reEnrollProfessor(professorId: number, opts: {
+        schoolYear?: string;
+        targetSchoolYear?: string;
+        classId?: number;
+        courseId?: number;
+        gradeIds?: number[] | string;
+    }): Promise<IProfessorServiceResponse> {
+        try {
+            await this.ensureRepositoriesInitialized();
+            const { normalizeSchoolYear, schoolYearMatchValues } = await import("../lib/schoolYear");
+            const raw = (opts as { schoolYear?: unknown })?.schoolYear
+                ?? (opts as { targetSchoolYear?: unknown })?.targetSchoolYear;
+            const canon = normalizeSchoolYear(raw ?? undefined);
+            if (!canon) {
+                return {
+                    success: false,
+                    data: null,
+                    message: "Année scolaire invalide (attendu YYYY-YYYY)",
+                    error: "INVALID_SCHOOL_YEAR"
+                };
+            }
+            try {
+                const { requireYearWritable } = await import("../lib/yearGuard");
+                await requireYearWritable({ schoolYear: canon });
+            } catch (e: unknown) {
+                const msg = String((e as Error)?.message ?? e);
+                return { success: false, data: null, error: msg, message: "Année scolaire clôturée" };
+            }
+
+            const professor = await this.professorRepository.findOne({
+                where: { id: professorId },
+                relations: ['teaching', 'teaching.class', 'teaching.course', 'teaching.grades']
+            });
+
+            if (!professor) {
+                return {
+                    success: false,
+                    message: "Professeur non trouvé",
+                    error: "NOT_FOUND",
+                    data: null
+                };
+            }
+
+            const sys = schoolYearMatchValues(canon);
+            const history: TeachingAssignmentEntity[] = Array.isArray(professor.teaching)
+                ? professor.teaching as TeachingAssignmentEntity[]
+                : [];
+            const onTarget = history.filter((t) => t && typeof t.schoolYear === 'string' && sys.includes(t.schoolYear));
+            if (onTarget.length > 0) {
+                const details = this.mapToProfessorDetails(professor);
+                return {
+                    success: true,
+                    message: `Professeur déjà réinscrit en ${canon}`,
+                    error: null,
+                    data: { ...details, already: true, schoolYear: canon } as unknown as IProfessorDetails
+                };
+            }
+
+            // Source à cloner : affectation explicite si fournie, sinon la plus récente.
+            const hasExplicit = (opts?.classId != null) || (opts?.courseId != null) || (opts?.gradeIds != null);
+            const source = [...history].sort((a, b) => Number(b?.id ?? 0) - Number(a?.id ?? 0))[0];
+            if (!source && !hasExplicit) {
+                return {
+                    success: false,
+                    data: null,
+                    message: "Aucune affectation antérieure à reconduire — affectez manuellement (classe/matière)",
+                    error: "NO_TEACHING_HISTORY"
+                };
+            }
+
+            const clone = new TeachingAssignmentEntity();
+            clone.professor = professor;
+            clone.schoolYear = canon;
+            if (hasExplicit) {
+                if (opts.classId != null) {
+                    const cid = Number(opts.classId);
+                    if (!Number.isFinite(cid) || cid <= 0) {
+                        return { success: false, data: null, message: "classId invalide", error: "VALIDATION_ERROR" };
+                    }
+                    const grade = await this.gradeRepository.findOne({ where: { id: cid } });
+                    if (!grade) {
+                        return { success: false, data: null, message: "Classe non trouvée", error: "NOT_FOUND" };
+                    }
+                    clone.teachingType = TEACHING_TYPE.CLASS_TEACHER;
+                    clone.schoolType = 'PRIMARY';
+                    clone.class = grade;
+                } else {
+                    const rawCourse = (opts as { courseId?: unknown })?.courseId;
+                    const rawGrades = (opts as { gradeIds?: unknown })?.gradeIds;
+                    const courseId = rawCourse != null ? Number(rawCourse) : NaN;
+                    const gradeIdsArray: number[] = typeof rawGrades === 'string'
+                        ? String(rawGrades).split(',').map((v) => Number(v.trim())).filter((n) => Number.isFinite(n) && n > 0)
+                        : Array.isArray(rawGrades)
+                            ? (rawGrades as unknown[]).map((v) => Number(v)).filter((n) => Number.isFinite(n) && n > 0)
+                            : [];
+                    if ((!Number.isFinite(courseId) || courseId <= 0) && gradeIdsArray.length === 0) {
+                        return { success: false, data: null, message: "courseId et gradeIds manquants", error: "VALIDATION_ERROR" };
+                    }
+                    clone.teachingType = TEACHING_TYPE.SUBJECT_TEACHER;
+                    clone.schoolType = 'SECONDARY';
+                    if (Number.isFinite(courseId) && courseId > 0) {
+                        const course = await this.courseRepository.findOne({ where: { id: courseId } });
+                        if (!course) {
+                            return { success: false, data: null, message: "Matière non trouvée", error: "NOT_FOUND" };
+                        }
+                        clone.course = course;
+                    }
+                    if (gradeIdsArray.length > 0) {
+                        const grades = await this.gradeRepository.find({ where: { id: In(gradeIdsArray) } });
+                        if (grades.length > 0) {
+                            clone.class = grades[0];
+                            clone.grades = grades;
+                            clone.gradeIds = gradeIdsArray.join(',');
+                            clone.gradeNames = grades.map((g) => g.name).join(', ');
+                        }
+                    }
+                }
+            } else if (source) {
+                clone.teachingType = source.teachingType;
+                clone.schoolType = source.schoolType;
+                if (source.class) clone.class = source.class;
+                if (source.course) clone.course = source.course;
+                if (Array.isArray(source.grades) && source.grades.length > 0) clone.grades = source.grades;
+                if (source.gradeIds) clone.gradeIds = source.gradeIds;
+                if (source.gradeNames) clone.gradeNames = source.gradeNames;
+            }
+
+            await this.teachingAssignmentRepository.save(clone);
+
+            const updatedProfessor = await this.professorRepository.findOne({
+                where: { id: professorId },
+                relations: ['teaching', 'teaching.class', 'teaching.course', 'photo', 'documents', 'diploma', 'qualification']
+            });
+            const details = updatedProfessor ? this.mapToProfessorDetails(updatedProfessor) : null;
+
+            await this.dashboardService.getStats().catch(() => null);
+
+            try {
+                await (global as unknown as { auditLogService?: { record: (e: unknown) => Promise<unknown> } }).auditLogService?.record({
+                    action: "update",
+                    targetEntity: "Professor",
+                    targetId: String(professorId),
+                    summary: `Réinscription du professeur en ${canon}`,
+                    metadata: { schoolYear: canon, already: false },
+                    actor: await (global as unknown as { authService?: { getCurrentUser?: () => Promise<{ id: unknown; username: unknown; role: unknown; displayName?: unknown } | null> } }).authService?.getCurrentUser?.().then((u) => u ? { id: u.id, username: u.username, role: u.role, displayName: u.displayName ?? null } : null).catch(() => null),
+                });
+            } catch { /* audit best-effort */ }
+
+            return {
+                success: true,
+                message: `Professeur réinscrit en ${canon}`,
+                error: null,
+                data: details ? { ...details, already: false, schoolYear: canon } as unknown as IProfessorDetails : null
+            };
+        } catch (error) {
+            return {
+                success: false,
+                message: "Erreur lors de la réinscription du professeur",
+                error: error instanceof Error ? error.message : "Unknown error",
+                data: null
+            };
+        }
+    }
+
+    /**
+     * Réinscription profs en lot : continue sur échec + bilan {ok, failed}.
+     * Année cible unique (bilingue `schoolYear`/`targetSchoolYear`).
+     */
+    async batchReEnrollProfessors(professorIds: number[], opts: {
+        schoolYear?: string;
+        targetSchoolYear?: string;
+    }): Promise<IProfessorServiceResponse> {
+        try {
+            const details: unknown[] = [];
+            let ok = 0;
+            let failed = 0;
+            for (const id of professorIds) {
+                try {
+                    const r = await this.reEnrollProfessor(id, opts);
+                    details.push({ id, ...r });
+                    if (r.success) ok += 1;
+                    else failed += 1;
+                } catch (e) {
+                    failed += 1;
+                    details.push({ id, success: false, data: null, message: "Erreur réinscription", error: e instanceof Error ? e.message : String(e) });
+                }
+            }
+            const success = failed === 0;
+            return {
+                success,
+                data: { ok, failed, results: details } as unknown as IProfessorDetails,
+                message: success
+                    ? `${ok} réinscription(s) effectuée(s)`
+                    : `${ok} réussite(s), ${failed} échec(s) sur ${details.length}`,
+                error: success ? null : "BATCH_PARTIAL",
+            };
+        } catch (error) {
+            return {
+                success: false,
+                data: null,
+                message: "Erreur réinscriptions profs en lot",
+                error: error instanceof Error ? error.message : "Erreur inconnue"
+            };
+        }
+    }
+
     async getTeachingAssignments(professorId: number): Promise<IProfessorServiceResponse> {
         try {
             await this.ensureRepositoriesInitialized();
@@ -917,12 +1184,30 @@ export class ProfessorService {
         }
     }
 
-    async getTotalProfessors(): Promise<IProfessorServiceResponse> {
+    /**
+     * Compte STRICT par année (affectations TeachingAssignment.schoolYear).
+     * - schoolYear absent → année courante + warn (compat, jamais global).
+     * - schoolYear invalide → { success:false, error:"VALIDATION" }.
+     * - Année vide (aucune réaffectation) → 0.
+     */
+    async getTotalProfessors(schoolYear?: string | { schoolYear?: string }): Promise<IProfessorServiceResponse> {
         try {
             await this.ensureRepositoriesInitialized();
-            
+            const { resolveStrictSchoolYear } = await import("../lib/yearGuard");
+            const { schoolYearMatchValues } = await import("../lib/schoolYear");
+            let canon: string;
+            try {
+                const raw = typeof schoolYear === "string" ? schoolYear : (schoolYear as any)?.schoolYear;
+                canon = await resolveStrictSchoolYear(raw ?? undefined, "professor:count");
+            } catch (e) {
+                return { success: false, data: null, message: e instanceof Error ? e.message : "Année scolaire invalide", error: "VALIDATION" };
+            }
+            const sys = schoolYearMatchValues(canon);
+
             const count = await this.professorRepository
                 .createQueryBuilder('professor')
+                .innerJoin("professor.teaching", "teachingScoped", "teachingScoped.schoolYear IN (:...sys)", { sys })
+                .where("teachingScoped.deleted_at IS NULL")
                 .getCount();
 
             logger.debug('Nombre total de professeurs:', count);
@@ -990,14 +1275,29 @@ export class ProfessorService {
 
     /**
      * Récupérer le professeur enseignant un cours dans une classe spécifique
+     * STRICT par année (TeachingAssignment.schoolYear).
+     * - schoolYear absent → année courante + warn (compat, jamais global).
+     * - schoolYear invalide → { success:false, error:"VALIDATION" }.
+     * - period n'existe pas ici (pas de confusion période/année).
      */
-    async getProfessorByCourseAndGrade(courseId: number, gradeId: number): Promise<IProfessorServiceResponse> {
+    async getProfessorByCourseAndGrade(courseId: number, gradeId: number, schoolYear?: string | { schoolYear?: string }): Promise<IProfessorServiceResponse> {
         try {
             await this.ensureRepositoriesInitialized();
+            const { resolveStrictSchoolYear } = await import("../lib/yearGuard");
+            const { schoolYearMatchValues } = await import("../lib/schoolYear");
+            let canon: string;
+            try {
+                const raw = typeof schoolYear === "string" ? schoolYear : (schoolYear as any)?.schoolYear;
+                canon = await resolveStrictSchoolYear(raw ?? undefined, "professor:getByCourseAndGrade");
+            } catch (e) {
+                return { success: false, data: null, message: e instanceof Error ? e.message : "Année scolaire invalide", error: "VALIDATION" };
+            }
+            const sys = schoolYearMatchValues(canon);
             
             logger.debug(`🔍 Recherche professeur pour courseId=${courseId}, gradeId=${gradeId}`);
             
             // ÉTAPE 1 : Chercher un professeur de matière (SECONDARY) affecté spécifiquement à ce cours
+            // STRICT année : seules les affectations de l'année (sys) font foi.
             const secondaryTeachingAssignments = await this.teachingAssignmentRepository
                 .createQueryBuilder('teaching')
                 .leftJoinAndSelect('teaching.professor', 'professor')
@@ -1006,6 +1306,7 @@ export class ProfessorService {
                 .leftJoinAndSelect('teaching.grades', 'grades')
                 .where('teaching.course.id = :courseId', { courseId })
                 .andWhere('teaching.teachingType = :type', { type: TEACHING_TYPE.SUBJECT_TEACHER })
+                .andWhere('teaching.schoolYear IN (:...sys)', { sys })
                 .getMany();
 
             logger.debug(`📚 Affectations SECONDARY trouvées: ${secondaryTeachingAssignments.length}`);
@@ -1045,6 +1346,7 @@ export class ProfessorService {
                     .leftJoinAndSelect('teaching.class', 'class')
                     .where('teaching.class.id = :gradeId', { gradeId })
                     .andWhere('teaching.teachingType = :type', { type: TEACHING_TYPE.CLASS_TEACHER })
+                    .andWhere('teaching.schoolYear IN (:...sys)', { sys })
                     .getMany();
 
                 logger.debug(`👨‍🏫 Professeurs titulaires trouvés: ${classTacherAssignments.length}`);

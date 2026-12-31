@@ -46,6 +46,32 @@ import { accountingAuthService } from "./backend/services/accountingAuthService"
 
 
 // =================================================================
+// SINGLE-INSTANCE LOCK — fix NSIS "Eschool ne peut pas être fermé" (1.2.3).
+// Sans verrou, autoUpdater.quitAndInstall() relance un 2e process pendant
+// que l'installeur NSIS tente de remplacer Eschool.exe → l'installeur
+// échoue ("cannot be closed"). Le 2nd process quitte ici immédiatement et
+// rend le focus à la fenêtre primaire au lieu de verrouiller l'exe.
+// =================================================================
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  console.log('[single-instance] Second process détecté — quit immédiat.');
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    const primary = win ?? BrowserWindow.getAllWindows()[0];
+    if (primary) {
+      try {
+        if (primary.isMinimized()) primary.restore();
+        primary.show();
+        primary.focus();
+      } catch (e) {
+        console.warn('[single-instance] focus fenêtre primaire impossible:', (e as Error)?.message ?? e);
+      }
+    }
+  });
+}
+
+// =================================================================
 // INITIALISATION DE L'ENVIRONNEMENT
 // =================================================================
 console.log('Démarrage de l\'application...');
@@ -258,24 +284,23 @@ async function startApplication() {
   initializeServices();
   console.log('[3/4] Services métier initialisés avec succès.');
 
-  console.log('[3a/4] Activation année importée (si années sans courante)...');
+  console.log('[3a/4] Année en cours par date (lecture pure, sans auto-promotion)...');
   try {
     const ensured = await global.yearRepartitionService?.ensureOneCurrentAfterImport?.(new Date());
-    if (ensured?.data) console.log(`[3a/4] Année courante : ${(ensured.data as { schoolYear?: string }).schoolYear ?? '?'}.`);
-    else console.log('[3a/4] Aucune année courante (DB vide ou tout clôturé — création manuelle requise).');
+    if (ensured?.data) console.log(`[3a/4] Année en cours par date : ${(ensured.data as { schoolYear?: string }).schoolYear ?? '?'}.`);
+    else console.log('[3a/4] Aucune année en cours (vacances/inter-année, DB vide ou tout clôturé — empty-state, création manuelle requise).');
   } catch (error) {
-    console.warn('[3a/4] Activation année importée impossible (poursuite sans année) :', (error as Error)?.message ?? error);
+    console.warn('[3a/4] Lecture année par date impossible (poursuite sans année) :', (error as Error)?.message ?? error);
   }
 
-  // Demande 1 — année scolaire uniquement manuelle : AUCUNE auto-création au boot.
-  // ensureSchoolYear() neutralisé (deprecated, no-op côté service). La création
-  // se fait exclusivement via YearRepartitionView / YearRepartionForm (IPC create).
-  // Boot DB vide → getCurrent null → guard router redirect /school-repartition + banner.
-  // Fix import backup : la DB remplacée à froid peut contenir des années SANS
-  // courante (isCurrent jamais persisté). On active la plus récente OUVERTE
-  // (ACTIVATION d'existant, jamais de création — MANUAL_ONLY préservé) afin que
-  // le login propose une année au lieu de « Aucune année ouverte — lecture seule ».
-  // Idempotent : no-op si déjà une courante ou si DB vide / tout clôturé.
+  // RÈGLE DATE — année en cours ssi today ∈ [start,end] :
+  // AUCUNE auto-promotion vers la plus récente, AUCUNE auto-création au boot.
+  // ensureOneCurrentAfterImport() est neutralisé (lecture pure date-dérivée).
+  // Boot DB vide / vacances → getCurrent null → guard router redirect
+  // /school-repartition + banner empty-state. Création exclusivement manuelle
+  // via YearRepartitionView / YearRepartionForm (IPC create) + setCurrent
+  // (refus YEAR_OUT_OF_RANGE hors plage). Idempotent : no-op si aucune
+  // plage ne couvre today.
 
   console.log('[3b/4] Restauration de la session locale...');
   try {
@@ -459,7 +484,11 @@ ipcMain.handle('download-update', async () => {
 
 ipcMain.handle('install-update', () => {
   console.log('Installation de la mise à jour demandée')
-  setImmediate(() => autoUpdater.quitAndInstall())
+  // NOTE 1.2.3 (NSIS assisté oneClick:false) : isSilent=false + isForceRunAfter=true
+  // pour que l'installeur relance l'app après remplacement de Eschool.exe.
+  // Le single-instance lock + customInit NSIS garantissent qu'aucun process
+  // ne verrouille l'exe pendant l'install.
+  setImmediate(() => autoUpdater.quitAndInstall(false, true))
   return Promise.resolve()
 })
 

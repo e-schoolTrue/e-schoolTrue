@@ -47,8 +47,8 @@
 }
 
 .form-scroll-area {
-  width: 100%;
-  max-width: 900px;
+  width: 95%;
+  max-width: 72rem;
   flex: 1;
   min-height: 0;
   margin-bottom: 15px;
@@ -67,8 +67,8 @@
   display: flex;
   flex-direction: row;
   justify-content: center;
-  width: 100%;
-  max-width: 900px;
+  width: 95%;
+  max-width: 72rem;
   gap: 20px;
   padding: 20px 0;
   background-color: #fff;
@@ -123,6 +123,11 @@
 @media (max-width: 768px) {
   .wizard-view-container {
     padding: 10px;
+  }
+
+  .form-scroll-area,
+  .action-buttons {
+    width: 100%;
   }
 
   .form-scroll-area {

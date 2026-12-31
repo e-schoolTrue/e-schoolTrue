@@ -63,6 +63,14 @@ export class PaymentEntity {
     @Column({ type: "varchar", nullable: true })
     comment?: string;
 
+    /**
+     * Ordre d'imputation figé au paiement (FIRST_FIRST/LAST_FIRST/...
+     * cf. migration 180). Colonne DB snake_case `imputation_order`.
+     * Lecture legacy : tag `[Imputation:ORDER]` dans `comment` (repli).
+     */
+    @Column({ name: "imputation_order", type: "varchar", length: 24, nullable: true })
+    imputationOrder?: string | null;
+
     @ManyToOne(() => ScholarshipEntity, { onDelete: "CASCADE" })
     @JoinColumn({ name: "scholarshipId" })
     scholarship?: ScholarshipEntity;

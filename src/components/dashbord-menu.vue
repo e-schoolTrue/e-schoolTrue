@@ -6,6 +6,7 @@ import { Icon } from "@iconify/vue";
 import { useThemeStore } from '@/stores/themeStore'
 import { useUserStore } from '@/stores/userStore'
 import { useYearStore } from '@/stores/yearStore'
+import { findCoveringYear } from '@/utils/schoolYear'
 import UserMenu from '@/components/layout/UserMenu.vue'
 
 const themeStore = useThemeStore()
@@ -14,19 +15,32 @@ const yearStore = useYearStore()
 
 /**
  * Année de session — affichage LECTURE SEULE dans la barre menus.
- * Règle produit : AUCUN sélecteur d'année en cours de session.
- * Le header affiche `yearStore.activeYear` en readonly (el-tag, sans
- * dropdown, sans @change, sans appel `setActiveYear`).
+ * RÈGLE DATE : l'année "en cours" = today ∈ [start,end] (badge "(en cours)").
+ * Vacances/inter-année → aucune en cours (empty-state, pas de fallback).
  * `setActiveYear` réservé à `LoginView` (choix initial) et
  * `YearRepartitionView` admin (gouvernance). Les autres écrans consomment
  * silencieusement `yearStore.activeYear`.
  */
 
-/** Libellé readonly : ex. "2026-2027" + " (en cours)" / " — clôturée" en texte. */
+/** schoolYear couvrant today (ouverte uniquement), null si vacances/inter-année. */
+const dateCurrentSchoolYear = computed(() => {
+  try {
+    const covering = findCoveringYear(
+      yearStore.list.filter((y) => (y.status ?? 'active') !== 'closed'),
+      new Date(),
+    )
+    return covering?.schoolYear ?? null
+  } catch {
+    return null
+  }
+})
+
+/** Libellé readonly : ex. "2026-2027" + " (en cours)" par DATE / " — clôturée" en texte. */
 const activeYearLabel = computed(() => {
   const y = yearStore.activeYear
-  if (!y) return ''
-  return `${y.schoolYear}${y.isCurrent ? ' (en cours)' : ''}${y.status === 'closed' ? ' — clôturée' : ''}`
+  if (!y) return dateCurrentSchoolYear.value ? `${dateCurrentSchoolYear.value} (en cours)` : ''
+  const isDateCurrent = dateCurrentSchoolYear.value != null && y.schoolYear === dateCurrentSchoolYear.value
+  return `${y.schoolYear}${isDateCurrent ? ' (en cours)' : ''}${y.status === 'closed' ? ' — clôturée' : ''}`
 })
 
 // Filtrage menu : single source `filterMenu` de `@/utils/rbac`
@@ -116,6 +130,7 @@ const filteredItems = computed(() => filterMenu(AppItems, (...r) => userStore.ha
   display: flex;
   align-items: stretch;
   width: 100%;
+  overflow: visible;
   background-color: v-bind('themeStore.colors.menuBg');
 }
 
@@ -131,6 +146,8 @@ const filteredItems = computed(() => filterMenu(AppItems, (...r) => userStore.ha
   gap: 12px;
   padding-right: 8px;
   flex-shrink: 0;
+  overflow: visible;
+  max-width: 100%;
 }
 :deep(.el-sub-menu__title) {
   padding: 0 20px;
@@ -158,6 +175,9 @@ const filteredItems = computed(() => filterMenu(AppItems, (...r) => userStore.ha
   flex-shrink: 0;
   cursor: default;
   user-select: none;
+  white-space: nowrap;
+  overflow: visible;
+  max-width: none;
 }
 
 :deep(.el-menu--popup .el-menu-item:hover) {
